@@ -1,0 +1,197 @@
+# claude-orchestrator
+
+A zero-NuGet-dependency **.NET 8 / C#** (`net8.0` with `RollForward=Major` for .NET 8/9/10) harness that brings **Antigravity Orchestrator's** two-phase planner/executor loop to **Claude Code** across:
+
+- **Claude subscription** (Claude Desktop Code tab, CLI, VS Code)
+- **Amazon Bedrock** (`CLAUDE_CODE_USE_BEDROCK=1`)
+- **LiteLLM / custom gateways** (`ANTHROPIC_BASE_URL`)
+
+Works natively on **Windows, macOS, and Linux** — no Python, no `jq`, no `/advisor`, and no `--json-schema` beta headers required.
+
+---
+
+## How It Works
+
+```text
+  User Prompt (/orch <task>)
+          │
+          ▼
+  ┌──────────────────────────┐
+  │  orch-planner (read-only)│◄──────────────────────────────┐
+  │  Opus • Edit/Write locked│                               │
+  │  Mutating Bash blocked   │                               │
+  └───────────┬──────────────┘                               │
+              │ MODE: ANSWER ──► reply & release lock        │
+              │ MODE: PLAN (files, steps, VERIFY_CMD,        │
+              │             REPLAN_TRIGGERS)                 │
+              ▼                                              │
+  ┌──────────────────────────┐                               │
+  │  orch-executor (Sonnet)  │                               │
+  │  Edits + runs VERIFY_CMD │── fail 1/2 ──► 1 retry        │
+  └───────────┬──────────────┘── fail 2/2 ──► CIRCUIT BREAKER│
+              │                               LOCKED! ───────┘
+              │ SubagentStop runs VERIFY_CMD deterministically
+              ▼
+  ┌──────────────────────────┐
+  │ orch-reviewer (read-only)│
+  │ Opus • audits git diff   │── FAIL ──► replan w/ findings
+  └───────────┬──────────────┘
+              │ PASS
+              ▼
+        ctl done & summary
+```
+
+Two complementary modes ship in the single `claude-orch` binary:
+
+1. **Native Claude Code pack** (`claude-orch install`): embeds `orch-planner`, `orch-executor`, and `orch-reviewer` subagents, `/orch` and `/orch-off` skills, and `settings.json` lifecycle hooks (`UserPromptSubmit`, `SubagentStart`, `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `SubagentStop`, `SessionEnd`). All session state lives under `~/.claude/orchestrator/state` (never inside your git repo).
+2. **External headless runner** (`claude-orch run "<task>"`): wraps `claude -p --output-format json` with zero hook dependency — works even in CI or on locked-down enterprise laptops where IT sets `allowManagedHooksOnly: true`.
+
+---
+
+## Quickstart
+
+### Prerequisites
+- .NET SDK 8.0, 9.0, or 10.0 (`dotnet --version`)
+- Claude Code CLI or Claude Desktop (Code tab)
+
+### macOS / Linux
+```bash
+git clone <this-repo> claude-orchestrator
+cd claude-orchestrator
+./install.sh
+```
+
+### Windows (PowerShell)
+```powershell
+git clone <this-repo> claude-orchestrator
+cd claude-orchestrator
+.\install.ps1
+```
+
+Then restart Claude Code (or Desktop) and run:
+```text
+/orch add input validation to the signup endpoint and unit tests
+```
+
+Run diagnostics anytime:
+```bash
+~/.claude/orchestrator/bin/claude-orch ctl doctor
+# Windows:
+& "$env:USERPROFILE\.claude\orchestrator\bin\claude-orch.exe" ctl doctor
+```
+
+---
+
+## Provider Setup Guides
+
+### 1. Claude Subscription (Desktop Code Tab / CLI / VS Code)
+Default preset (`claude-sub`) uses the built-in `opus` and `sonnet` aliases with `effort: high` on the planner and reviewer:
+```bash
+./install.sh --preset claude-sub
+```
+In Claude Desktop's Code tab, `/orch` and hooks work automatically because `install.sh` / `install.ps1` writes the **full absolute executable path** into `settings.json` and `SKILL.md` (no `PATH` assumptions).
+
+### 2. Amazon Bedrock
+Pin your org's Bedrock inference profile IDs in your shell (or pass explicit model IDs at install time):
+```bash
+export CLAUDE_CODE_USE_BEDROCK=1
+export ANTHROPIC_DEFAULT_OPUS_MODEL="us.anthropic.claude-opus-5-6"
+export ANTHROPIC_DEFAULT_SONNET_MODEL="us.anthropic.claude-sonnet-5-6"
+
+./install.sh --preset bedrock
+# Or override models directly in agent frontmatter:
+./install.sh --preset bedrock \
+  --planner-model "us.anthropic.claude-opus-5-6" \
+  --executor-model "us.anthropic.claude-sonnet-5-6" \
+  --reviewer-model "us.anthropic.claude-opus-5-6"
+```
+
+### 3. LiteLLM / Custom Gateways
+The `litellm` preset automatically omits `effort:` from agent frontmatter (avoiding proxy rejection of beta effort fields). Set `CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS=1` if your gateway strips experimental headers:
+```bash
+export ANTHROPIC_BASE_URL="https://litellm.corp.example.com"
+export CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS=1
+
+./install.sh --preset litellm \
+  --planner-model "opus" \
+  --executor-model "sonnet" \
+  --reviewer-model "opus"
+```
+
+---
+
+## Usage
+
+### Interactive (inside Claude Code / Desktop Code tab)
+- `/orch <task>` — single-task orchestrator run (releases main-session lock when done)
+- `/orch --sticky <task>` — keeps main-session read-only lock active across follow-up turns
+- `/orch-off` (or `/orch off`) — immediately disables orchestrator mode and releases the lock
+
+### Session Control & Diagnostics
+```bash
+claude-orch ctl status [--session ID] [--json]
+claude-orch ctl doctor [--claude-dir PATH]
+claude-orch ctl set-plan --verify-cmd "dotnet test" [--replan]
+claude-orch ctl off
+```
+
+### External Headless Runner (CI or `allowManagedHooksOnly: true`)
+```bash
+claude-orch run "Refactor payment retries and add tests" \
+  --cwd /path/to/repo \
+  --verify-cmd "dotnet test" \
+  --max-failures 2 \
+  --max-replans 3
+
+# LiteLLM / Bedrock friendly flags:
+claude-orch run --no-effort --planner-model opus --executor-model sonnet --dry-run "Investigate timeout bug"
+```
+
+Notice `claude-orch run` intentionally avoids `--json-schema` and parses fenced JSON blocks with plain-text fallback so it works cleanly behind Bedrock and LiteLLM proxies.
+
+---
+
+## Installer Options
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--scope user\|project` | `user` | Install into `~/.claude` or `./.claude` |
+| `--target-dir PATH` | — | Explicit `.claude` directory (useful for testing) |
+| `--preset claude-sub\|bedrock\|litellm` | `claude-sub` | Provider preset (`litellm` omits `effort`) |
+| `--planner-model MODEL` | `opus` | Planner model alias or full ID |
+| `--executor-model MODEL` | `sonnet` | Executor model alias or full ID |
+| `--reviewer-model MODEL` | `opus` | Reviewer model alias or full ID |
+| `--effort LEVEL` / `--no-effort` | `high` | Effort level for planner/reviewer frontmatter |
+| `--max-failures N` | `2` | Consecutive verification failures before circuit breaker |
+| `--no-main-lock` | off | Allow main thread to edit source files during `/orch` |
+
+### Environment Overrides
+- `CLAUDE_ORCH_STATE_DIR` — override session state directory (default `~/.claude/orchestrator/state`)
+- `CLAUDE_ORCH_MAX_FAILURES` — override circuit-breaker threshold
+- `CLAUDE_ORCH_ENFORCE_MAIN_READONLY` — `true`/`false`
+- `CLAUDE_ORCH_VERIFY_TIMEOUT` — seconds before `SubagentStop` verification times out
+
+### Uninstall
+```bash
+./uninstall.sh
+# Windows:
+.\uninstall.ps1
+```
+Removes only orchestrator-owned agents, skills, `settings.json` hook entries, and `<claude_dir>/orchestrator/`, leaving all other hooks and settings untouched.
+
+---
+
+## Troubleshooting
+
+- **Hooks blocked at work (`allowManagedHooksOnly: true`)**: Run `claude-orch ctl doctor` to check. If managed policy blocks user/project hooks, use `claude-orch run "<task>"` instead — it enforces the same loop externally.
+- **Desktop app can't find `dotnet` / `claude-orch`**: `install.sh` / `install.ps1` embeds the full path to `claude-orch`, and `claude-orch` is a compiled `.NET` app. Verify with `claude-orch ctl doctor`.
+- **Re-installing is safe**: Existing `settings.json` is backed up (`settings.json.bak.<timestamp>`) and only previous `claude-orch hook` entries are replaced.
+
+---
+
+## Building & Testing
+
+```bash
+dotnet build ClaudeOrch.sln -c Release
+dotnet test ClaudeOrch.sln -c Release
+```
