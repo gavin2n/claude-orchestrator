@@ -56,14 +56,14 @@ Two complementary modes ship in the single `claude-orch` binary:
 
 ### macOS / Linux
 ```bash
-git clone <this-repo> claude-orchestrator
+git clone https://github.com/gavin2n/claude-orchestrator.git claude-orchestrator
 cd claude-orchestrator
 ./install.sh
 ```
 
 ### Windows (PowerShell)
 ```powershell
-git clone <this-repo> claude-orchestrator
+git clone https://github.com/gavin2n/claude-orchestrator.git claude-orchestrator
 cd claude-orchestrator
 .\install.ps1
 ```
