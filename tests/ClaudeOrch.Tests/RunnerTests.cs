@@ -368,6 +368,22 @@ public sealed class RunnerTests : IDisposable
     }
 
     [Fact]
+    public void ParseNonZeroClaudeError_PreservesCostAndFormatsReason()
+    {
+        var maxTurnsJson = """{"subtype":"error_max_turns","terminal_reason":"max_turns","session_id":"s-123","total_cost_usd":0.0516}""";
+        var (err, sid, cost) = RunnerCommand.ParseNonZeroClaudeError(new ProcessResult(1, maxTurnsJson, string.Empty, false));
+        Assert.Equal("error_max_turns (max_turns)", err);
+        Assert.Equal("s-123", sid);
+        Assert.Equal(0.0516, cost, 4);
+
+        var authJson = """{"result":"Not logged in","api_error":"no_credential","session_id":"s-auth","total_cost_usd":0.0}""";
+        var (err2, sid2, cost2) = RunnerCommand.ParseNonZeroClaudeError(new ProcessResult(1, authJson, string.Empty, false));
+        Assert.Equal("Not logged in (no_credential)", err2);
+        Assert.Equal("s-auth", sid2);
+        Assert.Equal(0.0, cost2, 4);
+    }
+
+    [Fact]
     public async Task Runner_LocalOpenAiWorker_SolvesWithZeroClaudeCalls()
     {
         var port = GetFreePort();

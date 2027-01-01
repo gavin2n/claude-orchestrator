@@ -111,7 +111,7 @@ public sealed class WorkerTier
     public int MaxFailures { get; set; } = 1;
 
     [JsonPropertyName("timeout_sec")]
-    public int TimeoutSec { get; set; } = 180;
+    public int TimeoutSec { get; set; } = 420;
 
     [JsonPropertyName("disable_betas")]
     public bool DisableBetas { get; set; }

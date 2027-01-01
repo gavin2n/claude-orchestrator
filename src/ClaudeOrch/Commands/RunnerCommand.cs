@@ -83,7 +83,7 @@ public static class RunnerCommand
                 ReviewEffort = "low",
                 Workers = new List<WorkerTier>
                 {
-                    new() { Name = "sonnet", Provider = "claude", Model = "sonnet", MaxTurns = 30, MaxFailures = 2 },
+                    new() { Name = "sonnet", Provider = "claude", Model = "sonnet", MaxTurns = 30, MaxFailures = 2, TimeoutSec = 420 },
                 },
             },
             ["pro-saver"] = new EscalationProfile
@@ -99,8 +99,8 @@ public static class RunnerCommand
                 ReviewEffort = "low",
                 Workers = new List<WorkerTier>
                 {
-                    new() { Name = "haiku", Provider = "claude", Model = "haiku", MaxTurns = 15, MaxFailures = 1 },
-                    new() { Name = "sonnet", Provider = "claude", Model = "sonnet", MaxTurns = 25, MaxFailures = 2 },
+                    new() { Name = "haiku", Provider = "claude", Model = "haiku", MaxTurns = 15, MaxFailures = 1, TimeoutSec = 300 },
+                    new() { Name = "sonnet", Provider = "claude", Model = "sonnet", MaxTurns = 25, MaxFailures = 2, TimeoutSec = 420 },
                 },
             },
             ["local-first"] = new EscalationProfile
@@ -117,8 +117,8 @@ public static class RunnerCommand
                 Workers = new List<WorkerTier>
                 {
                     BuildDefaultLocalTier(),
-                    new() { Name = "haiku", Provider = "claude", Model = "haiku", MaxTurns = 15, MaxFailures = 1 },
-                    new() { Name = "sonnet", Provider = "claude", Model = "sonnet", MaxTurns = 25, MaxFailures = 2 },
+                    new() { Name = "haiku", Provider = "claude", Model = "haiku", MaxTurns = 15, MaxFailures = 1, TimeoutSec = 300 },
+                    new() { Name = "sonnet", Provider = "claude", Model = "sonnet", MaxTurns = 25, MaxFailures = 2, TimeoutSec = 420 },
                 },
             },
             ["deepseek-first"] = new EscalationProfile
@@ -147,7 +147,7 @@ public static class RunnerCommand
                         CostPer1MInput = 0.28,
                         CostPer1MOutput = 0.42,
                     },
-                    new() { Name = "sonnet", Provider = "claude", Model = "sonnet", MaxTurns = 25, MaxFailures = 2 },
+                    new() { Name = "sonnet", Provider = "claude", Model = "sonnet", MaxTurns = 25, MaxFailures = 2, TimeoutSec = 420 },
                 },
             },
             ["local-deepseek-claude"] = new EscalationProfile
@@ -177,7 +177,7 @@ public static class RunnerCommand
                         CostPer1MInput = 0.28,
                         CostPer1MOutput = 0.42,
                     },
-                    new() { Name = "sonnet", Provider = "claude", Model = "sonnet", MaxTurns = 25, MaxFailures = 2 },
+                    new() { Name = "sonnet", Provider = "claude", Model = "sonnet", MaxTurns = 25, MaxFailures = 2, TimeoutSec = 420 },
                 },
             },
         };
@@ -1230,8 +1230,8 @@ public static class RunnerCommand
 
         if (proc.ExitCode != 0)
         {
-            var err = FormatNonZeroClaudeError(proc);
-            return new ClaudeInvocationResult(false, string.Empty, string.Empty, 0, $"exit {proc.ExitCode}: {err}");
+            var (err, errSessionId, errCost) = ParseNonZeroClaudeError(proc);
+            return new ClaudeInvocationResult(false, string.Empty, errSessionId, errCost, $"exit {proc.ExitCode}: {err}");
         }
 
         try
@@ -1263,21 +1263,39 @@ public static class RunnerCommand
         }
     }
 
-    private static string FormatNonZeroClaudeError(ProcessResult proc)
+    public static (string Error, string SessionId, double CostUsd) ParseNonZeroClaudeError(ProcessResult proc)
     {
+        var sessionId = string.Empty;
+        var cost = 0.0;
         if (!string.IsNullOrWhiteSpace(proc.StdOut))
         {
             try
             {
                 if (JsonNode.Parse(proc.StdOut) is JsonObject obj)
                 {
+                    sessionId = obj["session_id"] is JsonValue sv && sv.TryGetValue<string>(out var sid) ? sid : string.Empty;
+                    if (obj["total_cost_usd"] is JsonValue cv && cv.TryGetValue<double>(out var cd))
+                    {
+                        cost = cd;
+                    }
+
                     var result = obj["result"] is JsonValue rv && rv.TryGetValue<string>(out var rs) ? rs : null;
                     if (!string.IsNullOrWhiteSpace(result))
                     {
                         var apiErr = obj["api_error"] is JsonValue av && av.TryGetValue<string>(out var a) ? a : null;
-                        return string.IsNullOrWhiteSpace(apiErr)
+                        var msg = string.IsNullOrWhiteSpace(apiErr)
                             ? ProcessRunner.Truncate(result, 800)
                             : $"{ProcessRunner.Truncate(result, 700)} ({apiErr})";
+                        return (msg, sessionId, cost);
+                    }
+
+                    var subtype = obj["subtype"] is JsonValue stv && stv.TryGetValue<string>(out var st) ? st : null;
+                    var term = obj["terminal_reason"] is JsonValue trv && trv.TryGetValue<string>(out var tr) ? tr : null;
+                    if (!string.IsNullOrWhiteSpace(subtype) || !string.IsNullOrWhiteSpace(term))
+                    {
+                        var reason = string.IsNullOrWhiteSpace(subtype) ? term! :
+                            (string.IsNullOrWhiteSpace(term) ? subtype! : $"{subtype} ({term})");
+                        return (reason, sessionId, cost);
                     }
                 }
             }
@@ -1288,7 +1306,7 @@ public static class RunnerCommand
         }
 
         var fallback = string.IsNullOrWhiteSpace(proc.StdErr) ? proc.StdOut : proc.StdErr;
-        return ProcessRunner.Truncate(fallback, 800);
+        return (ProcessRunner.Truncate(fallback, 800), sessionId, cost);
     }
 
     private static string BuildPlanPrompt(string task, string? verifyCmdOverride, string trackedFiles, string initialVerifyNote)
