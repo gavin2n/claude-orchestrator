@@ -280,7 +280,15 @@ public sealed class RunnerTests : IDisposable
             Assert.Contains("--strict-mcp-config", argsLog);
             Assert.Contains("--disable-slash-commands", argsLog);
             Assert.Contains("--tools", argsLog);
+            Assert.DoesNotContain("--tools\",\"\"", argsLog);
             Assert.DoesNotContain("--json-schema", argsLog);
+
+            var argLines = argsLog.Split(new[] { "\r\n", "\n" }, StringSplitOptions.RemoveEmptyEntries);
+            Assert.True(argLines.Length >= 3);
+            var reviewArgs = JsonNode.Parse(argLines[^1])!.AsArray().Select(n => n!.GetValue<string>()).ToList();
+            var toolsIdx = reviewArgs.IndexOf("--tools");
+            Assert.True(toolsIdx >= 0 && toolsIdx + 1 < reviewArgs.Count);
+            Assert.Equal("Read,Grep,Glob", reviewArgs[toolsIdx + 1]);
         }
         finally
         {
@@ -536,6 +544,33 @@ public sealed class RunnerTests : IDisposable
         {
             Environment.SetEnvironmentVariable("MOCK_SCENARIO", null);
         }
+    }
+
+    [Fact]
+    public void GetGitDiff_IncludesUntrackedTextFiles_AndSkipsBinary()
+    {
+        File.WriteAllText(Path.Combine(_repoDir, "new_helper.py"), "def greet():\n    return 'hello'\n");
+        File.WriteAllBytes(Path.Combine(_repoDir, "blob.bin"), new byte[] { 0x89, 0x50, 0x00, 0x47 });
+
+        var diff = ProcessRunner.GetGitDiff(_repoDir);
+        Assert.Contains("diff --git a/new_helper.py b/new_helper.py", diff);
+        Assert.Contains("new file", diff);
+        Assert.Contains("+def greet():", diff);
+        Assert.Contains("+    return 'hello'", diff);
+        Assert.DoesNotContain("blob.bin", diff);
+    }
+
+    [Fact]
+    public void GetEffectiveProfiles_IncludesThoroughAndMediumBalancedReview()
+    {
+        var profiles = RunnerCommand.GetEffectiveProfiles(new ClaudeOrch.Models.OrchestratorConfig());
+        Assert.True(profiles.TryGetValue("thorough", out var thorough));
+        Assert.Equal("high", thorough!.PlanEffort);
+        Assert.Equal("high", thorough.ReviewEffort);
+        Assert.Equal("high", thorough.ReplanEffort);
+
+        Assert.True(profiles.TryGetValue("balanced", out var balanced));
+        Assert.Equal("medium", balanced!.ReviewEffort);
     }
 
     private static int GetFreePort()

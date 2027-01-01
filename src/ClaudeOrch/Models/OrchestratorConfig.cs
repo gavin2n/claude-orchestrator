@@ -32,7 +32,7 @@ public sealed class OrchestratorConfig
     public string? ReplanEffort { get; set; } = "high";
 
     [JsonPropertyName("review_effort")]
-    public string? ReviewEffort { get; set; } = "low";
+    public string? ReviewEffort { get; set; } = "medium";
 
     [JsonPropertyName("strategy")]
     public string Strategy { get; set; } = "plan-first";

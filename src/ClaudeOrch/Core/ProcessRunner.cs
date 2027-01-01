@@ -121,18 +121,94 @@ public static class ProcessRunner
 
     public static string GetGitDiff(string cwd, int maxChars = 16000)
     {
+        const long maxUntrackedBytes = 256 * 1024;
+        const int binaryCheckBytes = 8192;
+        var sb = new StringBuilder();
+
         try
         {
             var res = RunProcess("git", new[] { "diff" }, cwd, stdin: null, timeoutSec: 20);
-            if (res.ExitCode == 0)
+            if (res.ExitCode == 0 && !string.IsNullOrEmpty(res.StdOut))
             {
-                var diff = res.StdOut;
-                if (diff.Length > maxChars)
-                {
-                    return diff[..maxChars] + Environment.NewLine + "...[diff truncated]";
-                }
-                return diff;
+                sb.Append(res.StdOut);
             }
+
+            if (sb.Length < maxChars)
+            {
+                var untracked = RunProcess("git", new[] { "ls-files", "--others", "--exclude-standard" }, cwd, stdin: null, timeoutSec: 15);
+                if (untracked.ExitCode == 0 && !string.IsNullOrWhiteSpace(untracked.StdOut))
+                {
+                    var relPaths = untracked.StdOut
+                        .Split(new[] { "\r\n", "\n" }, StringSplitOptions.RemoveEmptyEntries)
+                        .Select(p => p.Trim())
+                        .Where(p => !string.IsNullOrEmpty(p))
+                        .OrderBy(p => p, StringComparer.OrdinalIgnoreCase)
+                        .ToList();
+
+                    foreach (var relPath in relPaths)
+                    {
+                        if (sb.Length >= maxChars)
+                        {
+                            break;
+                        }
+
+                        var fullPath = Path.Combine(cwd, relPath.Replace('/', Path.DirectorySeparatorChar));
+                        if (!File.Exists(fullPath))
+                        {
+                            continue;
+                        }
+
+                        byte[] bytes;
+                        try
+                        {
+                            var info = new FileInfo(fullPath);
+                            if (info.Length > maxUntrackedBytes)
+                            {
+                                continue;
+                            }
+                            bytes = File.ReadAllBytes(fullPath);
+                        }
+                        catch
+                        {
+                            continue;
+                        }
+
+                        var checkLen = Math.Min(bytes.Length, binaryCheckBytes);
+                        if (bytes.AsSpan(0, checkLen).IndexOf((byte)0) >= 0)
+                        {
+                            continue;
+                        }
+
+                        var content = Encoding.UTF8.GetString(bytes);
+                        var normalizedPath = relPath.Replace('\\', '/');
+                        if (sb.Length > 0 && sb[^1] != '\n')
+                        {
+                            sb.Append('\n');
+                        }
+                        sb.Append("diff --git a/").Append(normalizedPath).Append(" b/").Append(normalizedPath).Append('\n');
+                        sb.Append("new file\n");
+                        sb.Append("--- /dev/null\n");
+                        sb.Append("+++ b/").Append(normalizedPath).Append('\n');
+
+                        var lines = content.Replace("\r\n", "\n").Replace('\r', '\n').Split('\n');
+                        var lineCount = lines.Length;
+                        if (lineCount > 0 && lines[^1].Length == 0)
+                        {
+                            lineCount--;
+                        }
+                        for (var i = 0; i < lineCount && sb.Length < maxChars + 64; i++)
+                        {
+                            sb.Append('+').Append(lines[i]).Append('\n');
+                        }
+                    }
+                }
+            }
+
+            if (sb.Length > maxChars)
+            {
+                return sb.ToString(0, maxChars) + Environment.NewLine + "...[diff truncated]";
+            }
+            return sb.ToString();
         }
         catch
         {

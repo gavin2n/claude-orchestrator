@@ -106,7 +106,7 @@ public sealed class InstallerAndDoctorTests : IDisposable
         var plannerText = File.ReadAllText(Path.Combine(_claudeDir, "agents", "orch-planner.md"));
         var reviewerText = File.ReadAllText(Path.Combine(_claudeDir, "agents", "orch-reviewer.md"));
         Assert.Contains("effort: medium", plannerText);
-        Assert.Contains("effort: low", reviewerText);
+        Assert.Contains("effort: medium", reviewerText);
         Assert.True(File.Exists(Path.Combine(_claudeDir, "agents", "orch-executor.md")));
         Assert.True(File.Exists(Path.Combine(_claudeDir, "skills", "orch", "SKILL.md")));
         Assert.True(File.Exists(Path.Combine(_claudeDir, "skills", "orch-off", "SKILL.md")));

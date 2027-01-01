@@ -10,16 +10,19 @@ namespace ClaudeOrch.Commands;
 public static class RunnerCommand
 {
     private const string LeanPlannerSystemPrompt =
-        "You are a read-only software architect. Inspect only the files needed, produce an exact minimal plan " +
-        "as the requested fenced JSON block, and never modify files.";
+        "You are a read-only software architect. Verify external dependency contracts from installed sources, " +
+        "trace full end-to-end call paths and sibling operations, check backwards compatibility and failure/recovery semantics, " +
+        "and produce an exact minimal plan as the requested fenced JSON block. Never modify files.";
 
     private const string LeanExecutorSystemPrompt =
         "You are a precise code-editing worker. Apply minimal, exact changes matching the task and plan. " +
         "Do not refactor unrelated code or invent extra features.";
 
     private const string LeanReviewerSystemPrompt =
-        "You are a strict independent code reviewer. Audit the git diff and verification results for correctness, " +
-        "edge cases, contract regressions, and test integrity. Respond ONLY with the requested fenced JSON block.";
+        "You are a strict independent code reviewer. Use Read, Grep, and Glob to inspect untouched callers, " +
+        "sibling endpoints, and installed dependency types before issuing PASS. Audit the git diff and verification results " +
+        "for correctness, edge cases, contract regressions, failure/recovery semantics, backwards compatibility, and test integrity. " +
+        "Respond ONLY with the requested fenced JSON block.";
 
     private static readonly Regex FencedJsonRegex = new(
         @"```(?:json)?\s*(\{.*?\})\s*```",
@@ -73,17 +76,32 @@ public static class RunnerCommand
         {
             ["balanced"] = new EscalationProfile
             {
-                Description = "Opus lean plan (medium) -> Sonnet exec -> external verify -> warm Opus replan (high) -> Opus review (low).",
+                Description = "Opus lean plan (medium) -> Sonnet exec -> external verify -> warm Opus replan (high) -> Opus review (medium).",
                 Strategy = "plan-first",
                 ReviewMode = "always",
                 PlannerModel = "opus",
                 ReviewerModel = "opus",
                 PlanEffort = "medium",
                 ReplanEffort = "high",
-                ReviewEffort = "low",
+                ReviewEffort = "medium",
                 Workers = new List<WorkerTier>
                 {
                     new() { Name = "sonnet", Provider = "claude", Model = "sonnet", MaxTurns = 30, MaxFailures = 2, TimeoutSec = 420 },
+                },
+            },
+            ["thorough"] = new EscalationProfile
+            {
+                Description = "Deep audit profile: Opus plan (high) -> Sonnet exec -> external verify -> warm Opus replan (high) -> Opus review (high).",
+                Strategy = "plan-first",
+                ReviewMode = "always",
+                PlannerModel = "opus",
+                ReviewerModel = "opus",
+                PlanEffort = "high",
+                ReplanEffort = "high",
+                ReviewEffort = "high",
+                Workers = new List<WorkerTier>
+                {
+                    new() { Name = "sonnet", Provider = "claude", Model = "sonnet", MaxTurns = 35, MaxFailures = 2, TimeoutSec = 480 },
                 },
             },
             ["pro-saver"] = new EscalationProfile
@@ -328,7 +346,7 @@ public static class RunnerCommand
                 maxTurns: null,
                 resumeSessionId: null,
                 cwd,
-                timeoutSec: 300,
+                timeoutSec: 420,
                 opts.Verbose,
                 systemPrompt: leanMode ? LeanPlannerSystemPrompt : null,
                 allowedBuiltinTools: leanMode ? "Read,Grep,Glob" : null,
@@ -522,7 +540,7 @@ public static class RunnerCommand
                     plan,
                     string.Join("\n\n", failureHistory),
                     ProcessRunner.GetGitDiffStat(cwd),
-                    ProcessRunner.GetGitDiff(cwd, 12000),
+                    ProcessRunner.GetGitDiff(cwd, 18000),
                     reviewFindings: null);
 
                 var replanRes = InvokePlannerReplan(
@@ -565,9 +583,8 @@ public static class RunnerCommand
                 break;
             }
 
-            var diffText = ProcessRunner.GetGitDiff(cwd, 16000);
-            var diffTruncated = diffText.EndsWith("...[diff truncated]", StringComparison.Ordinal);
-            var reviewTools = leanMode ? (diffTruncated ? "Read,Grep,Glob" : string.Empty) : null;
+            var diffText = ProcessRunner.GetGitDiff(cwd, 24000);
+            var reviewTools = leanMode ? "Read,Grep,Glob" : null;
 
             Log($"[ORCH] Phase 3: REVIEW (model={reviewerModel}, effort={reviewEffort ?? "default"}, tools={(reviewTools is null ? "default" : (reviewTools.Length == 0 ? "none" : reviewTools))})", opts.Verbose);
             var revRes = InvokeClaude(
@@ -586,7 +603,7 @@ public static class RunnerCommand
                 maxTurns: null,
                 resumeSessionId: null,
                 cwd,
-                timeoutSec: 300,
+                timeoutSec: 420,
                 opts.Verbose,
                 systemPrompt: leanMode ? LeanReviewerSystemPrompt : null,
                 allowedBuiltinTools: reviewTools,
@@ -629,7 +646,7 @@ public static class RunnerCommand
                 plan,
                 failureDetails: string.Empty,
                 ProcessRunner.GetGitDiffStat(cwd),
-                ProcessRunner.GetGitDiff(cwd, 12000),
+                ProcessRunner.GetGitDiff(cwd, 18000),
                 reviewFindings: review.Findings.Count > 0 ? string.Join("\n", review.Findings.Select(f => "- " + f)) : revRes.Text);
 
             var revReplanRes = InvokePlannerReplan(
@@ -690,7 +707,7 @@ public static class RunnerCommand
             maxTurns: null,
             resumeSessionId: warmResume ? plannerSessionId : null,
             cwd,
-            timeoutSec: 300,
+            timeoutSec: 420,
             opts.Verbose,
             systemPrompt: (leanMode && !warmResume) ? LeanPlannerSystemPrompt : null,
             allowedBuiltinTools: leanMode ? "Read,Grep,Glob" : null,
@@ -713,7 +730,7 @@ public static class RunnerCommand
                 maxTurns: null,
                 resumeSessionId: null,
                 cwd,
-                timeoutSec: 300,
+                timeoutSec: 420,
                 opts.Verbose,
                 systemPrompt: leanMode ? LeanPlannerSystemPrompt : null,
                 allowedBuiltinTools: leanMode ? "Read,Grep,Glob" : null,
@@ -1335,6 +1352,12 @@ public static class RunnerCommand
         sb.AppendLine(task);
         sb.AppendLine();
         sb.AppendLine("""
+            Planning checklist:
+            - Real dependency contracts: When code touches a third-party library/SDK, inspect its installed source/types (e.g. .venv, node_modules, vendor dirs) instead of assuming field types or timeouts; plan tests that instantiate real library objects rather than hand-rolled mocks whenever feasible.
+            - End-to-end & sibling coverage: Trace changes across all layers (UI/CLI -> request schemas -> routes -> service -> persistence), not just a cited file; check sibling endpoints/operations for the same bug class (locking, HTTP error codes, error cleanup, legacy data migration).
+            - Failure & recovery semantics: Handle partial failures safely (avoid committing local state that strands the user if remote steps fail), keep cancel/disconnect paths unblocked during slow or hung I/O with bounded timeouts, and remove partial/invalid files on parse/validation errors.
+            - Backwards compatibility & runtime environment: Preserve/convert valid legacy user configs/files instead of rejecting them as corrupt, and ensure network/security filters fit the app's actual deployment environment (e.g., local/LAN/offline vs public internet).
+
             Respond with ONLY a fenced JSON block matching this shape:
             ```json
             {
@@ -1496,7 +1519,14 @@ public static class RunnerCommand
     {
         return $$"""
             You are an independent read-only Reviewer. Do NOT edit any files.
+            Use Read, Grep, and Glob to verify assumptions directly against the codebase, untouched callers, sibling endpoints, and installed dependencies — do not rely solely on the diff or executor summary.
             Audit the changes strictly against the original task and plan. Return FAIL only for real correctness, security, contract, scope, or test defects.
+
+            Adversarial audit checklist:
+            - Mock fidelity: Flag tests that fake third-party SDK/library types with guessed shapes/types instead of verifying or instantiating real library types.
+            - End-to-end & sibling gaps: Verify UI/API/schema/service/docs wiring is complete and sibling operations share the same locking, error mapping, cleanup, and legacy-data handling.
+            - Failure & recovery paths: Check partial-failure consequences, hung-I/O timeouts/cancellation/disconnect paths, and leftover corrupt files on error.
+            - Backwards compatibility & environment fit: Flag stricter validation or network allowlists that break legacy user configs or the app's normal operating environment.
 
             Original task:
             {{task}}
@@ -1728,7 +1758,7 @@ public static class RunnerCommand
               --verify-cmd CMD             Override verification command
               --plan-effort LEVEL          Planner effort (default: medium)
               --replan-effort LEVEL        Replanner effort (default: high)
-              --review-effort LEVEL        Reviewer effort (default: low)
+              --review-effort LEVEL        Reviewer effort (default: medium)
               --max-failures N             Consecutive failures before replan/escalation (default: 2)
               --max-replans N              Max planner replans (default: 3)
               --executor-max-turns N       Max turns per executor run (default: 30)

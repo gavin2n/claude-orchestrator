@@ -132,7 +132,7 @@ public static class InstallCommand
             : (planEffortOverride ?? (effortExplicitlySet ? effort : (preset == "litellm" ? null : "medium")));
         var effectiveReviewEffort = noEffort
             ? null
-            : (reviewEffortOverride ?? (effortExplicitlySet ? effort : (preset == "litellm" ? null : "low")));
+            : (reviewEffortOverride ?? (effortExplicitlySet ? effort : (preset == "litellm" ? null : "medium")));
 
         var orchDir = Path.Combine(claudeDir, "orchestrator");
         var configPath = Path.Combine(orchDir, "config.json");
