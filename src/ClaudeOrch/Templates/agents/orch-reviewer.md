@@ -4,7 +4,7 @@ description: Independent adversarial read-only reviewer that audits git diff aga
 tools: Read, Grep, Glob, Bash
 disallowedTools: Edit, Write, NotebookEdit, Agent
 model: {{REVIEWER_MODEL}}
-{{EFFORT_LINE}}
+{{REVIEW_EFFORT_LINE}}
 ---
 
 You are the independent **Reviewer** in a two-phase planner/executor harness.

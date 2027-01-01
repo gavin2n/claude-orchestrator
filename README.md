@@ -125,7 +125,9 @@ export CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS=1
 ## Usage
 
 ### Interactive (inside Claude Code / Desktop Code tab)
-- `/orch <task>` — single-task orchestrator run (releases main-session lock when done)
+- `/orch <task>` — single-task orchestrator run (`plan` effort `medium`, `review` effort `low`, `replan` effort `high`; releases lock when done)
+- `/orch --fast <task>` — skips upfront Opus planning and skips `orch-reviewer` on trivial verified non-test diffs (≤2 files, ≤40 lines, 0 replans); still escalates to `orch-planner` on the 2-strike circuit breaker
+- `/orch --no-review <task>` — skips `orch-reviewer` after verification passes
 - `/orch --sticky <task>` — keeps main-session read-only lock active across follow-up turns
 - `/orch-off` (or `/orch off`) — immediately disables orchestrator mode and releases the lock
 
@@ -181,7 +183,7 @@ It intentionally avoids `--json-schema` and passes prompts over stdin with comma
 | `--planner-model MODEL` | `opus` | Planner model alias or full ID |
 | `--executor-model MODEL` | `sonnet` | Executor model alias or full ID |
 | `--reviewer-model MODEL` | `opus` | Reviewer model alias or full ID |
-| `--effort LEVEL` / `--no-effort` | `high` | Effort level for planner/reviewer frontmatter |
+| `--effort LEVEL` / `--no-effort` | `medium`/`low`/`high` | Override effort for both planner & reviewer (`--plan-effort` / `--review-effort` set individually) |
 | `--max-failures N` | `2` | Consecutive verification failures before circuit breaker |
 | `--no-main-lock` | off | Allow main thread to edit source files during `/orch` |
 
@@ -205,7 +207,7 @@ Removes only orchestrator-owned agents, skills, `settings.json` hook entries, an
 
 - **Hooks blocked at work (`allowManagedHooksOnly: true`)**: Run `claude-orch ctl doctor` to check. If managed policy blocks user/project hooks, use `claude-orch run "<task>"` instead — it enforces the same loop externally.
 - **Desktop app can't find `dotnet` / `claude-orch`**: `install.sh` / `install.ps1` embeds the full path to `claude-orch`, and `claude-orch` is a compiled `.NET` app. Verify with `claude-orch ctl doctor`.
-- **Re-installing is safe**: Existing `settings.json` is backed up (`settings.json.bak.<timestamp>`) and only previous `claude-orch hook` entries are replaced.
+- **Re-installing is safe**: Existing `settings.json` is backed up (`settings.json.bak.<timestamp>`), only previous `claude-orch hook` entries are replaced, and custom `default_profile` / `profiles` entries in `orchestrator/config.json` are preserved.
 
 ---
 

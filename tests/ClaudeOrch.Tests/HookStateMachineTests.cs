@@ -178,6 +178,27 @@ public sealed class HookStateMachineTests : IDisposable
 
         var status = StateStore.LoadSession(sid);
         Assert.Equal("executing", status.Phase);
+    }
+
+    [Fact]
+    public void OrchFastAndNoReviewFlags_AreStrippedFromTask()
+    {
+        var sid = "fast-flags-session";
+        var activate = RunHook(new
+        {
+            hook_event_name = "UserPromptSubmit",
+            session_id = sid,
+            prompt = "/orch --fast --no-review fix the off-by-one bug",
+        });
+        Assert.NotNull(activate);
+        var ctx = activate!["hookSpecificOutput"]?["additionalContext"]?.GetValue<string>() ?? string.Empty;
+        Assert.Contains("fast", ctx);
+        Assert.Contains("no-review", ctx);
+
+        var status = StateStore.LoadSession(sid);
+        Assert.True(status.Active);
+        Assert.Equal("executing", status.Phase);
+        Assert.Equal("fix the off-by-one bug", status.Task);
 
         // /orch-off releases lock
         RunHook(new { hook_event_name = "UserPromptSubmit", session_id = sid, prompt = "/orch-off" });

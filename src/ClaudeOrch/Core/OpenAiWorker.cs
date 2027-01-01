@@ -173,15 +173,34 @@ public static class OpenAiWorker
                 return new WorkerExecResult(false, Unavailable: false, string.Empty, string.Empty, ComputeCost(tier, totalPromptTokens, totalCompletionTokens), "missing choices[0].message", turn);
             }
 
-            messages.Add((JsonObject)message.DeepClone());
-
             var content = message["content"] is JsonValue cv && cv.TryGetValue<string>(out var cs) ? cs : string.Empty;
+            var toolCalls = message["tool_calls"] as JsonArray;
+            if (string.IsNullOrWhiteSpace(content) && (toolCalls is null || toolCalls.Count == 0))
+            {
+                var reasoning = message["reasoning_content"] is JsonValue rv && rv.TryGetValue<string>(out var rs) ? rs : string.Empty;
+                if (!string.IsNullOrWhiteSpace(reasoning))
+                {
+                    content = reasoning;
+                }
+            }
+
+            // Sanitize assistant message before echoing back so llama-server/basalt never reject reasoning_content fields.
+            var cleanAssistant = new JsonObject
+            {
+                ["role"] = "assistant",
+                ["content"] = content ?? string.Empty,
+            };
+            if (toolCalls is not null && toolCalls.Count > 0)
+            {
+                cleanAssistant["tool_calls"] = toolCalls.DeepClone();
+            }
+            messages.Add(cleanAssistant);
+
             if (!string.IsNullOrWhiteSpace(content))
             {
                 lastText = StripThinkBlocks(content);
             }
 
-            var toolCalls = message["tool_calls"] as JsonArray;
             if (toolCalls is null || toolCalls.Count == 0)
             {
                 var cost = ComputeCost(tier, totalPromptTokens, totalCompletionTokens);
@@ -201,7 +220,13 @@ public static class OpenAiWorker
                 var callId = tc["id"]?.GetValue<string>() ?? $"call_{turn}";
                 var fn = tc["function"] as JsonObject;
                 var fnName = fn?["name"]?.GetValue<string>() ?? string.Empty;
-                var fnArgsRaw = fn?["arguments"]?.GetValue<string>() ?? "{}";
+                var fnArgsNode = fn?["arguments"];
+                var fnArgsRaw = fnArgsNode switch
+                {
+                    JsonValue jv when jv.TryGetValue<string>(out var s) => s,
+                    JsonObject jo => jo.ToJsonString(),
+                    _ => "{}",
+                };
 
                 if (verbose)
                 {

@@ -47,6 +47,8 @@ public static class InstallCommand
         string? executorModel = null;
         string? reviewerModel = null;
         string? effort = null;
+        string? planEffortOverride = null;
+        string? reviewEffortOverride = null;
         var noEffort = false;
         var effortExplicitlySet = false;
         var maxFailures = 2;
@@ -81,6 +83,12 @@ public static class InstallCommand
                 case "--effort" when i + 1 < args.Length:
                     effort = args[++i];
                     effortExplicitlySet = true;
+                    break;
+                case "--plan-effort" when i + 1 < args.Length:
+                    planEffortOverride = args[++i];
+                    break;
+                case "--review-effort" when i + 1 < args.Length:
+                    reviewEffortOverride = args[++i];
                     break;
                 case "--no-effort":
                     noEffort = true;
@@ -119,6 +127,16 @@ public static class InstallCommand
         var effectiveEffort = noEffort
             ? null
             : (effortExplicitlySet ? effort : (preset == "litellm" ? null : "high"));
+        var effectivePlanEffort = noEffort
+            ? null
+            : (planEffortOverride ?? (effortExplicitlySet ? effort : (preset == "litellm" ? null : "medium")));
+        var effectiveReviewEffort = noEffort
+            ? null
+            : (reviewEffortOverride ?? (effortExplicitlySet ? effort : (preset == "litellm" ? null : "low")));
+
+        var orchDir = Path.Combine(claudeDir, "orchestrator");
+        var configPath = Path.Combine(orchDir, "config.json");
+        var existingCfg = File.Exists(configPath) ? StateStore.LoadConfig(configPath) : null;
 
         var cfg = new OrchestratorConfig
         {
@@ -127,16 +145,22 @@ public static class InstallCommand
             ExecutorModel = executorModel ?? "sonnet",
             ReviewerModel = reviewerModel ?? "opus",
             Effort = effectiveEffort,
+            PlanEffort = effectivePlanEffort,
+            ReplanEffort = effectiveEffort,
+            ReviewEffort = effectiveReviewEffort,
             MaxFailures = maxFailures,
             EnforceMainReadonly = enforceMainReadonly,
+            DefaultProfile = existingCfg?.DefaultProfile ?? string.Empty,
+            Profiles = existingCfg?.Profiles ?? new Dictionary<string, EscalationProfile>(StringComparer.OrdinalIgnoreCase),
         };
 
-        var orchDir = Path.Combine(claudeDir, "orchestrator");
         Directory.CreateDirectory(orchDir);
-        StateStore.SaveConfig(Path.Combine(orchDir, "config.json"), cfg);
+        StateStore.SaveConfig(configPath, cfg);
 
         var quotedBin = QuoteCommandPath(resolvedBin);
         var effortLine = string.IsNullOrWhiteSpace(cfg.Effort) ? string.Empty : $"effort: {cfg.Effort}";
+        var planEffortLine = string.IsNullOrWhiteSpace(cfg.PlanEffort) ? string.Empty : $"effort: {cfg.PlanEffort}";
+        var reviewEffortLine = string.IsNullOrWhiteSpace(cfg.ReviewEffort) ? string.Empty : $"effort: {cfg.ReviewEffort}";
 
         foreach (var (suffix, dest) in AgentTemplates)
         {
@@ -144,10 +168,11 @@ public static class InstallCommand
                 .Replace("{{PLANNER_MODEL}}", cfg.PlannerModel, StringComparison.Ordinal)
                 .Replace("{{EXECUTOR_MODEL}}", cfg.ExecutorModel, StringComparison.Ordinal)
                 .Replace("{{REVIEWER_MODEL}}", cfg.ReviewerModel, StringComparison.Ordinal)
-                .Replace("{{EXECUTOR_MAX_TURNS}}", cfg.ExecutorMaxTurns.ToString(), StringComparison.Ordinal)
-                .Replace("{{EFFORT_LINE}}\r\n", string.IsNullOrEmpty(effortLine) ? string.Empty : effortLine + "\n", StringComparison.Ordinal)
-                .Replace("{{EFFORT_LINE}}\n", string.IsNullOrEmpty(effortLine) ? string.Empty : effortLine + "\n", StringComparison.Ordinal)
-                .Replace("{{EFFORT_LINE}}", effortLine, StringComparison.Ordinal);
+                .Replace("{{EXECUTOR_MAX_TURNS}}", cfg.ExecutorMaxTurns.ToString(), StringComparison.Ordinal);
+
+            content = ReplaceLineToken(content, "{{PLAN_EFFORT_LINE}}", planEffortLine);
+            content = ReplaceLineToken(content, "{{REVIEW_EFFORT_LINE}}", reviewEffortLine);
+            content = ReplaceLineToken(content, "{{EFFORT_LINE}}", effortLine);
 
             var destPath = Path.Combine(claudeDir, dest);
             StateStore.AtomicWriteText(destPath, content);
@@ -169,7 +194,7 @@ public static class InstallCommand
         Console.WriteLine($"  Preset:         {cfg.Preset}");
         Console.WriteLine($"  Executable:     {resolvedBin}");
         Console.WriteLine($"  Models:         planner={cfg.PlannerModel}, executor={cfg.ExecutorModel}, reviewer={cfg.ReviewerModel}");
-        Console.WriteLine($"  Effort:         {cfg.Effort ?? "(omitted)"}");
+        Console.WriteLine($"  Effort:         plan={cfg.PlanEffort ?? "(omitted)"}, review={cfg.ReviewEffort ?? "(omitted)"}, replan={cfg.ReplanEffort ?? "(omitted)"}");
         Console.WriteLine($"  Max failures:   {cfg.MaxFailures}");
         Console.WriteLine($"  Main lock:      {cfg.EnforceMainReadonly}");
         Console.WriteLine("Restart Claude Code (CLI / Desktop Code tab) if already open, then try /orch <task>.");
@@ -252,6 +277,12 @@ public static class InstallCommand
             ? Path.Combine(Environment.CurrentDirectory, ".claude")
             : StateStore.GetDefaultClaudeDir();
     }
+
+    private static string ReplaceLineToken(string content, string token, string replacement)
+        => content
+            .Replace(token + "\r\n", string.IsNullOrEmpty(replacement) ? string.Empty : replacement + "\n", StringComparison.Ordinal)
+            .Replace(token + "\n", string.IsNullOrEmpty(replacement) ? string.Empty : replacement + "\n", StringComparison.Ordinal)
+            .Replace(token, replacement, StringComparison.Ordinal);
 
     private static string QuoteCommandPath(string path)
     {
@@ -429,7 +460,9 @@ public static class InstallCommand
               --planner-model MODEL    Planner model alias/ID (default: opus)
               --executor-model MODEL   Executor model alias/ID (default: sonnet)
               --reviewer-model MODEL   Reviewer model alias/ID (default: opus)
-              --effort LEVEL           Planner/reviewer effort frontmatter (default: high; omitted on litellm)
+              --effort LEVEL           Override effort for both planner and reviewer
+              --plan-effort LEVEL      Planner effort frontmatter (default: medium; omitted on litellm)
+              --review-effort LEVEL    Reviewer effort frontmatter (default: low; omitted on litellm)
               --no-effort              Omit effort from agent frontmatter
               --max-failures N         Consecutive failures before circuit breaker (default: 2)
               --no-main-lock           Do not lock the main thread read-only during /orch

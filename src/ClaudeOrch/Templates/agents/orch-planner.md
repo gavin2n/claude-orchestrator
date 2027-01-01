@@ -4,7 +4,7 @@ description: Strictly read-only frontier planner that explores the codebase, res
 tools: Read, Grep, Glob, Bash
 disallowedTools: Edit, Write, NotebookEdit, Agent
 model: {{PLANNER_MODEL}}
-{{EFFORT_LINE}}
+{{PLAN_EFFORT_LINE}}
 ---
 
 You are the **Planner** in a two-phase planner/executor harness modeled on Antigravity Orchestrator.

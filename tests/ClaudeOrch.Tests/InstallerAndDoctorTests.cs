@@ -102,12 +102,33 @@ public sealed class InstallerAndDoctorTests : IDisposable
             Assert.False(orchHookCmd.StartsWith('"'), $"Expected unquoted PowerShell-safe hook command, got: {orchHookCmd}");
         }
 
-        // Verify all rendered agent/skill files exist
-        Assert.True(File.Exists(Path.Combine(_claudeDir, "agents", "orch-planner.md")));
+        // Verify all rendered agent/skill files exist with tiered efforts
+        var plannerText = File.ReadAllText(Path.Combine(_claudeDir, "agents", "orch-planner.md"));
+        var reviewerText = File.ReadAllText(Path.Combine(_claudeDir, "agents", "orch-reviewer.md"));
+        Assert.Contains("effort: medium", plannerText);
+        Assert.Contains("effort: low", reviewerText);
         Assert.True(File.Exists(Path.Combine(_claudeDir, "agents", "orch-executor.md")));
-        Assert.True(File.Exists(Path.Combine(_claudeDir, "agents", "orch-reviewer.md")));
         Assert.True(File.Exists(Path.Combine(_claudeDir, "skills", "orch", "SKILL.md")));
         Assert.True(File.Exists(Path.Combine(_claudeDir, "skills", "orch-off", "SKILL.md")));
+
+        // Verify re-install preserves custom default_profile and profiles in config.json
+        var cfgPath = Path.Combine(_claudeDir, "orchestrator", "config.json");
+        var cfgJson = JsonNode.Parse(File.ReadAllText(cfgPath))!.AsObject();
+        cfgJson["default_profile"] = "local-custom";
+        cfgJson["profiles"] = new JsonObject
+        {
+            ["local-custom"] = new JsonObject
+            {
+                ["strategy"] = "adaptive",
+                ["review_mode"] = "auto",
+            },
+        };
+        File.WriteAllText(cfgPath, cfgJson.ToJsonString());
+        var r3 = ProcessRunner.RunProcess(_exePath, new[] { "install", "--target-dir", _claudeDir, "--bin-path", _exePath }, _tempDir);
+        Assert.Equal(0, r3.ExitCode);
+        var cfgAfter = JsonNode.Parse(File.ReadAllText(cfgPath))!.AsObject();
+        Assert.Equal("local-custom", cfgAfter["default_profile"]?.GetValue<string>());
+        Assert.NotNull(cfgAfter["profiles"]?["local-custom"]);
 
         // Verify doctor passes and does not leak smoke-test events into logs
         var doctor = ProcessRunner.RunProcess(_exePath, new[] { "ctl", "doctor", "--claude-dir", _claudeDir }, _tempDir);
@@ -150,6 +171,8 @@ public sealed class InstallerAndDoctorTests : IDisposable
         var plannerMd = File.ReadAllText(Path.Combine(_claudeDir, "agents", "orch-planner.md"));
         Assert.Contains("model: us.anthropic.claude-opus-5-6", plannerMd);
         Assert.DoesNotContain("effort:", plannerMd);
+        var reviewerMd = File.ReadAllText(Path.Combine(_claudeDir, "agents", "orch-reviewer.md"));
+        Assert.DoesNotContain("effort:", reviewerMd);
 
         var executorMd = File.ReadAllText(Path.Combine(_claudeDir, "agents", "orch-executor.md"));
         Assert.Contains("model: us.anthropic.claude-sonnet-5-6", executorMd);

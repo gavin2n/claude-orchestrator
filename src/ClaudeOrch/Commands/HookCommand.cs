@@ -24,6 +24,8 @@ public static class HookCommand
     private static readonly Regex OrchOffRegex = new(@"^\s*/orch(?:-off|\s+off)(?:\s|$)", RegexOptions.Compiled | RegexOptions.IgnoreCase);
     private static readonly Regex OrchOnRegex = new(@"^\s*/orch(?:\s+(.*))?$", RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.Singleline);
     private static readonly Regex StickyFlagRegex = new(@"(?:^|\s)--sticky(?:\s|$)", RegexOptions.Compiled | RegexOptions.IgnoreCase);
+    private static readonly Regex FastFlagRegex = new(@"(?:^|\s)--fast(?:\s|$)", RegexOptions.Compiled | RegexOptions.IgnoreCase);
+    private static readonly Regex NoReviewFlagRegex = new(@"(?:^|\s)--no-review(?:\s|$)", RegexOptions.Compiled | RegexOptions.IgnoreCase);
     private static readonly Regex ExitCodeRegex = new(@"\bexit\s+(?:code|status)\s*[:=]?\s*([1-9][0-9]*)\b", RegexOptions.Compiled | RegexOptions.IgnoreCase);
     private static readonly Regex PastedContentRegex = new(@"^\s*<pasted_content[^>]*>\s*(.*?)\s*</pasted_content[^>]*>\s*(?:\*\s*)?$", RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.Singleline);
     private static readonly Regex OuterCodeFenceRegex = new(@"^\s*```[^\r\n]*\r?\n(.*?)\r?\n```\s*(?:\*\s*)?$", RegexOptions.Compiled | RegexOptions.Singleline);
@@ -131,11 +133,15 @@ public static class HookCommand
         {
             var rawArgs = match.Groups[1].Success ? match.Groups[1].Value.Trim() : string.Empty;
             var sticky = StickyFlagRegex.IsMatch(rawArgs);
-            var task = StickyFlagRegex.Replace(rawArgs, " ").Trim();
+            var fast = FastFlagRegex.IsMatch(rawArgs);
+            var noReview = NoReviewFlagRegex.IsMatch(rawArgs);
+            var task = StickyFlagRegex.Replace(rawArgs, " ");
+            task = FastFlagRegex.Replace(task, " ");
+            task = NoReviewFlagRegex.Replace(task, " ").Trim();
 
             state.Active = true;
             state.Sticky = sticky;
-            state.Phase = "planning";
+            state.Phase = fast ? "executing" : "planning";
             state.Task = task;
             state.VerifyCmd = string.Empty;
             state.MaxFailures = cfg.MaxFailures;
@@ -147,14 +153,22 @@ public static class HookCommand
             StateStore.LogEvent("orch_on", sessionId, new Dictionary<string, object?>
             {
                 ["sticky"] = sticky,
+                ["fast"] = fast,
+                ["no_review"] = noReview,
                 ["task"] = ProcessRunner.Truncate(task, 200),
             });
 
-            var modeNote = sticky ? "sticky" : "single-task";
+            var flags = new List<string> { sticky ? "sticky" : "single-task" };
+            if (fast) flags.Add("fast");
+            if (noReview) flags.Add("no-review");
+            var modeNote = string.Join(", ", flags);
+            var delegationNote = fast
+                ? "Fast mode: skip upfront orch-planner and start with orch-executor directly; escalate to orch-planner only on NEEDS_REPLAN / 2-strike failure, and skip orch-reviewer for trivial verified non-test diffs."
+                : "Delegate planning to orch-planner, edits to orch-executor, and final audit to orch-reviewer.";
             return HookPayloads.AdditionalContext(
                 "UserPromptSubmit",
                 $"[ORCHESTRATOR] Active ({modeNote}, max_failures={state.MaxFailures}). Session ID: {sessionId}. " +
-                "Main thread is locked read-only for source files; delegate planning to orch-planner, edits to orch-executor, and final audit to orch-reviewer.");
+                $"Main thread is locked read-only for source files; {delegationNote}");
         }
 
         if (state.Active)
