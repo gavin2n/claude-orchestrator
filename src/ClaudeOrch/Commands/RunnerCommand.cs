@@ -9,6 +9,18 @@ namespace ClaudeOrch.Commands;
 
 public static class RunnerCommand
 {
+    private const string LeanPlannerSystemPrompt =
+        "You are a read-only software architect. Inspect only the files needed, produce an exact minimal plan " +
+        "as the requested fenced JSON block, and never modify files.";
+
+    private const string LeanExecutorSystemPrompt =
+        "You are a precise code-editing worker. Apply minimal, exact changes matching the task and plan. " +
+        "Do not refactor unrelated code or invent extra features.";
+
+    private const string LeanReviewerSystemPrompt =
+        "You are a strict independent code reviewer. Audit the git diff and verification results for correctness, " +
+        "edge cases, contract regressions, and test integrity. Respond ONLY with the requested fenced JSON block.";
+
     private static readonly Regex FencedJsonRegex = new(
         @"```(?:json)?\s*(\{.*?\})\s*```",
         RegexOptions.Compiled | RegexOptions.Singleline | RegexOptions.IgnoreCase);
@@ -29,6 +41,9 @@ public static class RunnerCommand
         public string Task { get; set; } = string.Empty;
         public string? TaskFile { get; set; }
         public string Cwd { get; set; } = Environment.CurrentDirectory;
+        public string? Profile { get; set; }
+        public string? Strategy { get; set; }
+        public string? ReviewMode { get; set; }
         public string? PlannerModel { get; set; }
         public string? ExecutorModel { get; set; }
         public string? ReviewerModel { get; set; }
@@ -37,12 +52,158 @@ public static class RunnerCommand
         public int? MaxReplans { get; set; }
         public int? ExecutorMaxTurns { get; set; }
         public string PermissionMode { get; set; } = "acceptEdits";
+        public string? PlanEffort { get; set; }
+        public string? ReplanEffort { get; set; }
+        public string? ReviewEffort { get; set; }
         public bool NoEffort { get; set; }
         public bool NoReview { get; set; }
+        public bool FullPrompt { get; set; }
+        public bool AllowMcp { get; set; }
         public bool DryRun { get; set; }
         public string ClaudeBin { get; set; } = "claude";
+        public string? LocalUrl { get; set; }
+        public string? LocalModel { get; set; }
+        public string? LocalApiKeyFile { get; set; }
         public bool Verbose { get; set; }
     }
+
+    public static Dictionary<string, EscalationProfile> GetEffectiveProfiles(OrchestratorConfig cfg)
+    {
+        var profiles = new Dictionary<string, EscalationProfile>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["balanced"] = new EscalationProfile
+            {
+                Description = "Opus lean plan (medium) -> Sonnet exec -> external verify -> warm Opus replan (high) -> Opus review (low).",
+                Strategy = "plan-first",
+                ReviewMode = "always",
+                PlannerModel = "opus",
+                ReviewerModel = "opus",
+                PlanEffort = "medium",
+                ReplanEffort = "high",
+                ReviewEffort = "low",
+                Workers = new List<WorkerTier>
+                {
+                    new() { Name = "sonnet", Provider = "claude", Model = "sonnet", MaxTurns = 30, MaxFailures = 2 },
+                },
+            },
+            ["pro-saver"] = new EscalationProfile
+            {
+                Description = "Adaptive Haiku -> Sonnet -> warm Opus replan escalation with conditional review (stretches Claude Pro quota).",
+                Strategy = "adaptive",
+                ReviewMode = "auto",
+                TriageModel = "haiku",
+                PlannerModel = "opus",
+                ReviewerModel = "opus",
+                PlanEffort = "medium",
+                ReplanEffort = "high",
+                ReviewEffort = "low",
+                Workers = new List<WorkerTier>
+                {
+                    new() { Name = "haiku", Provider = "claude", Model = "haiku", MaxTurns = 15, MaxFailures = 1 },
+                    new() { Name = "sonnet", Provider = "claude", Model = "sonnet", MaxTurns = 25, MaxFailures = 2 },
+                },
+            },
+            ["local-first"] = new EscalationProfile
+            {
+                Description = "Local OpenAI-compatible worker (e.g. qwen4-35b/gemma4) -> Haiku -> Sonnet -> Opus replan.",
+                Strategy = "adaptive",
+                ReviewMode = "auto",
+                TriageModel = "haiku",
+                PlannerModel = "opus",
+                ReviewerModel = "opus",
+                PlanEffort = "medium",
+                ReplanEffort = "high",
+                ReviewEffort = "low",
+                Workers = new List<WorkerTier>
+                {
+                    BuildDefaultLocalTier(),
+                    new() { Name = "haiku", Provider = "claude", Model = "haiku", MaxTurns = 15, MaxFailures = 1 },
+                    new() { Name = "sonnet", Provider = "claude", Model = "sonnet", MaxTurns = 25, MaxFailures = 2 },
+                },
+            },
+            ["deepseek-first"] = new EscalationProfile
+            {
+                Description = "DeepSeek API worker (requires DEEPSEEK_API_KEY) -> Sonnet -> Opus replan.",
+                Strategy = "adaptive",
+                ReviewMode = "auto",
+                TriageModel = "haiku",
+                PlannerModel = "opus",
+                ReviewerModel = "opus",
+                PlanEffort = "medium",
+                ReplanEffort = "high",
+                ReviewEffort = "low",
+                Workers = new List<WorkerTier>
+                {
+                    new()
+                    {
+                        Name = "deepseek",
+                        Provider = "openai",
+                        BaseUrl = "https://api.deepseek.com/v1",
+                        Model = "deepseek-chat",
+                        ApiKeyEnv = "DEEPSEEK_API_KEY",
+                        MaxTurns = 18,
+                        MaxFailures = 1,
+                        TimeoutSec = 180,
+                        CostPer1MInput = 0.28,
+                        CostPer1MOutput = 0.42,
+                    },
+                    new() { Name = "sonnet", Provider = "claude", Model = "sonnet", MaxTurns = 25, MaxFailures = 2 },
+                },
+            },
+            ["local-deepseek-claude"] = new EscalationProfile
+            {
+                Description = "Full ladder: Local OpenAI ($0) -> DeepSeek -> Sonnet -> Opus replan.",
+                Strategy = "adaptive",
+                ReviewMode = "auto",
+                TriageModel = "haiku",
+                PlannerModel = "opus",
+                ReviewerModel = "opus",
+                PlanEffort = "medium",
+                ReplanEffort = "high",
+                ReviewEffort = "low",
+                Workers = new List<WorkerTier>
+                {
+                    BuildDefaultLocalTier(),
+                    new()
+                    {
+                        Name = "deepseek",
+                        Provider = "openai",
+                        BaseUrl = "https://api.deepseek.com/v1",
+                        Model = "deepseek-chat",
+                        ApiKeyEnv = "DEEPSEEK_API_KEY",
+                        MaxTurns = 18,
+                        MaxFailures = 1,
+                        TimeoutSec = 180,
+                        CostPer1MInput = 0.28,
+                        CostPer1MOutput = 0.42,
+                    },
+                    new() { Name = "sonnet", Provider = "claude", Model = "sonnet", MaxTurns = 25, MaxFailures = 2 },
+                },
+            },
+        };
+
+        foreach (var (name, custom) in cfg.Profiles)
+        {
+            profiles[name] = custom.Clone();
+        }
+
+        return profiles;
+    }
+
+    private static WorkerTier BuildDefaultLocalTier() => new()
+    {
+        Name = "local",
+        Provider = "openai",
+        BaseUrl = Environment.GetEnvironmentVariable("CLAUDE_ORCH_LOCAL_URL") ?? "http://127.0.0.1:8080/v1",
+        Model = Environment.GetEnvironmentVariable("CLAUDE_ORCH_LOCAL_MODEL") ?? "qwen4-35b",
+        ApiKeyEnv = "CLAUDE_ORCH_LOCAL_API_KEY",
+        ApiKeyFile = Environment.GetEnvironmentVariable("CLAUDE_ORCH_LOCAL_API_KEY_FILE"),
+        MaxTurns = 15,
+        MaxFailures = 1,
+        TimeoutSec = 120,
+        CostPer1MInput = 0.0,
+        CostPer1MOutput = 0.0,
+    };
 
     public static int Execute(string[] args)
     {
@@ -80,101 +241,200 @@ public static class RunnerCommand
         }
 
         var cfg = StateStore.LoadConfig();
-        var plannerModel = opts.PlannerModel ?? cfg.PlannerModel;
-        var executorModel = opts.ExecutorModel ?? cfg.ExecutorModel;
-        var reviewerModel = opts.ReviewerModel ?? cfg.ReviewerModel;
-        var maxFailures = opts.MaxFailures ?? cfg.MaxFailures;
-        var maxReplans = opts.MaxReplans ?? cfg.MaxReplans;
-        var executorMaxTurns = opts.ExecutorMaxTurns ?? cfg.ExecutorMaxTurns;
-        var effort = opts.NoEffort ? null : cfg.Effort;
-        var cwd = Path.GetFullPath(StateStore.ExpandHome(opts.Cwd));
+        var profiles = GetEffectiveProfiles(cfg);
+        var profileName = !string.IsNullOrWhiteSpace(opts.Profile)
+            ? opts.Profile.Trim()
+            : (!string.IsNullOrWhiteSpace(cfg.DefaultProfile) ? cfg.DefaultProfile.Trim() : null);
 
-        var totalCost = 0.0;
-        var replanCount = 0;
-        var reviewVerdict = opts.NoReview ? "SKIPPED" : "N/A";
-        var finalStatus = "FAILED";
-
-        Log($"[ORCH] Phase 1: PLAN (model={plannerModel}, read-only)", opts.Verbose);
-        var planRes = InvokeClaude(
-            opts.ClaudeBin,
-            BuildPlanPrompt(opts.Task, opts.VerifyCmd),
-            plannerModel,
-            effort,
-            disallowedTools: new[] { "Edit", "Write", "NotebookEdit", "Agent" },
-            permissionMode: null,
-            maxTurns: null,
-            resumeSessionId: null,
-            cwd,
-            timeoutSec: 300,
-            opts.Verbose);
-
-        totalCost += planRes.CostUsd;
-        if (!planRes.Ok)
+        EscalationProfile? activeProfile = null;
+        if (profileName is not null)
         {
-            Console.Error.WriteLine($"[ORCH] Planner failed: {planRes.Error}");
+            if (!profiles.TryGetValue(profileName, out activeProfile))
+            {
+                Console.Error.WriteLine($"Unknown profile '{profileName}'. Available: {string.Join(", ", profiles.Keys.OrderBy(k => k))}");
+                return 1;
+            }
+        }
+
+        var strategy = (opts.Strategy ?? activeProfile?.Strategy ?? cfg.Strategy ?? "plan-first").ToLowerInvariant();
+        if (strategy is not ("plan-first" or "adaptive"))
+        {
+            Console.Error.WriteLine($"Invalid strategy '{strategy}'. Use: plan-first or adaptive.");
             return 1;
         }
 
-        var plan = ParsePlanOutput(planRes.Text, opts.VerifyCmd);
-        if (string.Equals(plan.Mode, "answer", StringComparison.OrdinalIgnoreCase))
+        var reviewMode = opts.NoReview
+            ? "never"
+            : (opts.ReviewMode ?? activeProfile?.ReviewMode ?? cfg.ReviewMode ?? "always").ToLowerInvariant();
+        if (reviewMode is not ("always" or "auto" or "never"))
         {
-            Console.WriteLine(!string.IsNullOrWhiteSpace(plan.DirectAnswer) ? plan.DirectAnswer : planRes.Text);
-            PrintSummary("ANSWERED", replanCount, maxReplans, "SKIPPED", totalCost, cwd);
-            return 0;
+            Console.Error.WriteLine($"Invalid review mode '{reviewMode}'. Use: always, auto, or never.");
+            return 1;
         }
 
-        var verifyCmd = !string.IsNullOrWhiteSpace(opts.VerifyCmd) ? opts.VerifyCmd : plan.VerifyCmd;
-        if (opts.DryRun)
+        var plannerModel = opts.PlannerModel ?? activeProfile?.PlannerModel ?? cfg.PlannerModel;
+        var executorModel = opts.ExecutorModel ?? cfg.ExecutorModel;
+        var reviewerModel = opts.ReviewerModel ?? activeProfile?.ReviewerModel ?? cfg.ReviewerModel;
+        var triageModel = activeProfile?.TriageModel ?? "haiku";
+        var maxFailures = opts.MaxFailures ?? cfg.MaxFailures;
+        var maxReplans = opts.MaxReplans ?? cfg.MaxReplans;
+        var executorMaxTurns = opts.ExecutorMaxTurns ?? cfg.ExecutorMaxTurns;
+        var leanMode = !opts.FullPrompt && cfg.LeanMode;
+
+        string? planEffort = opts.NoEffort ? null : (opts.PlanEffort ?? activeProfile?.PlanEffort ?? cfg.PlanEffort ?? cfg.Effort);
+        string? replanEffort = opts.NoEffort ? null : (opts.ReplanEffort ?? activeProfile?.ReplanEffort ?? cfg.ReplanEffort ?? cfg.Effort);
+        string? reviewEffort = opts.NoEffort ? null : (opts.ReviewEffort ?? activeProfile?.ReviewEffort ?? cfg.ReviewEffort ?? cfg.Effort);
+
+        var cwd = Path.GetFullPath(StateStore.ExpandHome(opts.Cwd));
+        var workers = BuildWorkerLadder(activeProfile, executorModel, executorMaxTurns, maxFailures, opts);
+
+        var totalCost = 0.0;
+        var costTrail = new List<(string Label, double CostUsd)>();
+        var replanCount = 0;
+        var reviewVerdict = reviewMode == "never" ? "SKIPPED" : "N/A";
+        var finalStatus = "FAILED";
+        var verifyCmd = opts.VerifyCmd ?? string.Empty;
+        var plannerSessionId = string.Empty;
+
+        // Free upfront context: tracked files + initial verification output (0 tokens).
+        var trackedFiles = ProcessRunner.GetGitTrackedFiles(cwd, 200);
+        var initialVerifyNote = string.Empty;
+        if (!string.IsNullOrWhiteSpace(verifyCmd) && !opts.DryRun)
         {
-            Console.WriteLine(JsonSerializer.Serialize(plan, StateStore.JsonOptions));
-            PrintSummary("DRY_RUN", replanCount, maxReplans, "SKIPPED", totalCost, cwd);
-            return 0;
+            Log($"[ORCH] Preflight verify: {verifyCmd}", opts.Verbose);
+            var preRes = ProcessRunner.RunShell(verifyCmd, cwd, cfg.VerifyTimeoutSec);
+            var formatted = FormatVerifyOutput(preRes);
+            initialVerifyNote = (!preRes.TimedOut && preRes.ExitCode == 0)
+                ? "Initial verification check passed (exit 0)."
+                : $"Initial verification FAILED:\n{ProcessRunner.Truncate(formatted, 2000)}";
+        }
+
+        PlanOutput plan;
+        var skipInitialPlan = strategy == "adaptive" && !opts.DryRun && !string.IsNullOrWhiteSpace(verifyCmd);
+
+        if (!skipInitialPlan)
+        {
+            var initialModel = strategy == "adaptive" ? triageModel : plannerModel;
+            var initialEffort = strategy == "adaptive" ? null : planEffort;
+            Log($"[ORCH] Phase 1: PLAN (model={initialModel}, effort={initialEffort ?? "default"}, lean={leanMode}, read-only)", opts.Verbose);
+
+            var planRes = InvokeClaude(
+                opts.ClaudeBin,
+                BuildPlanPrompt(opts.Task, opts.VerifyCmd, trackedFiles, initialVerifyNote),
+                initialModel,
+                initialEffort,
+                disallowedTools: new[] { "Edit", "Write", "NotebookEdit", "Agent" },
+                permissionMode: null,
+                maxTurns: null,
+                resumeSessionId: null,
+                cwd,
+                timeoutSec: 300,
+                opts.Verbose,
+                systemPrompt: leanMode ? LeanPlannerSystemPrompt : null,
+                allowedBuiltinTools: leanMode ? "Read,Grep,Glob" : null,
+                leanMode: leanMode,
+                allowMcp: opts.AllowMcp);
+
+            totalCost += planRes.CostUsd;
+            costTrail.Add(($"Plan({initialModel})", planRes.CostUsd));
+            if (!planRes.Ok)
+            {
+                Console.Error.WriteLine($"[ORCH] Planner failed: {planRes.Error}");
+                return 1;
+            }
+
+            if (string.Equals(initialModel, plannerModel, StringComparison.OrdinalIgnoreCase))
+            {
+                plannerSessionId = planRes.SessionId;
+            }
+
+            plan = ParsePlanOutput(planRes.Text, opts.VerifyCmd);
+            if (string.Equals(plan.Mode, "answer", StringComparison.OrdinalIgnoreCase))
+            {
+                Console.WriteLine(!string.IsNullOrWhiteSpace(plan.DirectAnswer) ? plan.DirectAnswer : planRes.Text);
+                PrintSummary("ANSWERED", replanCount, maxReplans, "SKIPPED", totalCost, cwd, costTrail);
+                return 0;
+            }
+
+            verifyCmd = !string.IsNullOrWhiteSpace(opts.VerifyCmd) ? opts.VerifyCmd : plan.VerifyCmd;
+            if (opts.DryRun)
+            {
+                Console.WriteLine(JsonSerializer.Serialize(plan, StateStore.JsonOptions));
+                PrintSummary("DRY_RUN", replanCount, maxReplans, "SKIPPED", totalCost, cwd, costTrail);
+                return 0;
+            }
+        }
+        else
+        {
+            Log($"[ORCH] Strategy=adaptive: skipping upfront Opus plan (workers: {string.Join(" -> ", workers.Select(w => w.Name))})", opts.Verbose);
+            plan = new PlanOutput
+            {
+                Mode = "plan",
+                Summary = opts.Task,
+                VerifyCmd = verifyCmd,
+            };
         }
 
         var lastVerifyOutput = string.Empty;
         var lastExecutorReport = string.Empty;
         var verifyPassed = false;
-        var reviewAttempted = false;
+        var startTierIndex = 0;
 
         while (true)
         {
-            var execPrompt = BuildExecutorPrompt(opts.Task, plan, verifyCmd);
-            Log($"[ORCH] Phase 2: EXECUTE (model={executorModel}, max_turns={executorMaxTurns}, replan={replanCount}/{maxReplans})", opts.Verbose);
-
-            var execRes = InvokeClaude(
-                opts.ClaudeBin,
-                execPrompt,
-                executorModel,
-                effort: null,
-                disallowedTools: new[] { "Agent" },
-                permissionMode: opts.PermissionMode,
-                maxTurns: executorMaxTurns,
-                resumeSessionId: null,
-                cwd,
-                timeoutSec: 600,
-                opts.Verbose);
-
-            totalCost += execRes.CostUsd;
-            if (!execRes.Ok)
-            {
-                Console.Error.WriteLine($"[ORCH] Executor failed: {execRes.Error}");
-                PrintSummary("EXECUTOR_ERROR", replanCount, maxReplans, reviewVerdict, totalCost, cwd);
-                return 1;
-            }
-
-            lastExecutorReport = execRes.Text;
-            var currentExecSession = execRes.SessionId;
-            var consecutiveFailures = 0;
             var failureHistory = new List<string>();
             verifyPassed = false;
+            var hadAnyWorkerRun = false;
 
-            if (string.IsNullOrWhiteSpace(verifyCmd))
+            for (var tierIdx = startTierIndex; tierIdx < workers.Count; tierIdx++)
             {
-                Log("[ORCH] No verify_cmd configured; skipping deterministic shell gate.", opts.Verbose);
-                verifyPassed = true;
-            }
-            else
-            {
+                var tier = workers[tierIdx];
+                var tierMaxFailures = opts.MaxFailures.HasValue && workers.Count == 1
+                    ? opts.MaxFailures.Value
+                    : Math.Max(1, tier.MaxFailures);
+
+                var prompt = (skipInitialPlan && replanCount == 0 && plan.Steps.Count == 0)
+                    ? BuildAdaptiveWorkerPrompt(opts.Task, verifyCmd, trackedFiles, initialVerifyNote)
+                    : BuildExecutorPrompt(opts.Task, plan, verifyCmd, leanMode);
+
+                Log($"[ORCH] Phase 2: EXECUTE tier={tier.Name} (provider={tier.Provider}, model={tier.Model}, max_turns={tier.MaxTurns}, replan={replanCount}/{maxReplans})", opts.Verbose);
+
+                var execRes = RunWorkerTier(
+                    tier,
+                    prompt,
+                    opts,
+                    verifyCmd,
+                    cwd,
+                    leanMode,
+                    out var openAiSession);
+
+                totalCost += execRes.CostUsd;
+                if (execRes.Unavailable)
+                {
+                    Log($"[ORCH] Tier '{tier.Name}' unavailable ({execRes.Error}); escalating.", opts.Verbose);
+                    continue;
+                }
+
+                costTrail.Add(($"Exec({tier.Name})", execRes.CostUsd));
+                if (!execRes.Ok)
+                {
+                    Log($"[ORCH] Tier '{tier.Name}' error ({execRes.Error}); escalating.", opts.Verbose);
+                    failureHistory.Add($"Tier {tier.Name} error: {execRes.Error}");
+                    continue;
+                }
+
+                hadAnyWorkerRun = true;
+                lastExecutorReport = execRes.Text;
+                var currentSessionId = execRes.SessionId;
+                var consecutiveFailures = 0;
+
+                if (string.IsNullOrWhiteSpace(verifyCmd))
+                {
+                    Log("[ORCH] No verify_cmd configured; skipping deterministic shell gate.", opts.Verbose);
+                    verifyPassed = true;
+                    break;
+                }
+
                 while (true)
                 {
                     Log($"[ORCH] Verifying: {verifyCmd}", opts.Verbose);
@@ -184,51 +444,72 @@ public static class RunnerCommand
 
                     if (!vRes.TimedOut && vRes.ExitCode == 0)
                     {
-                        Log("[ORCH] Verification PASSED.", opts.Verbose);
+                        Log($"[ORCH] Verification PASSED (tier={tier.Name}).", opts.Verbose);
                         verifyPassed = true;
                         break;
                     }
 
                     consecutiveFailures++;
-                    failureHistory.Add($"Attempt {consecutiveFailures} ({verifyCmd}):\n{ProcessRunner.Truncate(combined, 1500)}");
-                    Log($"[ORCH] Verification FAILED ({consecutiveFailures}/{maxFailures}).", opts.Verbose);
+                    failureHistory.Add($"Tier {tier.Name} attempt {consecutiveFailures}/{tierMaxFailures} ({verifyCmd}):\n{ProcessRunner.Truncate(combined, 1500)}");
+                    Log($"[ORCH] Verification FAILED ({consecutiveFailures}/{tierMaxFailures}) on tier={tier.Name}.", opts.Verbose);
 
-                    if (consecutiveFailures >= maxFailures)
+                    if (consecutiveFailures >= tierMaxFailures)
                     {
                         break;
                     }
 
-                    // Failure 1: resume same executor session for one focused retry.
-                    var fixPrompt = BuildRetryPrompt(verifyCmd, combined, consecutiveFailures, maxFailures);
-                    var retryRes = InvokeClaude(
-                        opts.ClaudeBin,
-                        fixPrompt,
-                        executorModel,
-                        effort: null,
-                        disallowedTools: new[] { "Agent" },
-                        permissionMode: opts.PermissionMode,
-                        maxTurns: executorMaxTurns,
-                        resumeSessionId: string.IsNullOrEmpty(currentExecSession) ? null : currentExecSession,
-                        cwd,
-                        timeoutSec: 600,
-                        opts.Verbose);
+                    var fixPrompt = BuildRetryPrompt(verifyCmd, combined, consecutiveFailures, tierMaxFailures, leanMode);
+                    WorkerExecResult retryRes;
+                    if (string.Equals(tier.Provider, "openai", StringComparison.OrdinalIgnoreCase) && openAiSession is not null)
+                    {
+                        retryRes = openAiSession.Send(fixPrompt);
+                    }
+                    else
+                    {
+                        retryRes = InvokeClaudeAsWorker(
+                            tier,
+                            fixPrompt,
+                            opts,
+                            verifyCmd,
+                            cwd,
+                            leanMode,
+                            string.IsNullOrEmpty(currentSessionId) ? null : currentSessionId);
+                    }
 
                     totalCost += retryRes.CostUsd;
+                    costTrail.Add(($"Retry({tier.Name})", retryRes.CostUsd));
                     if (!retryRes.Ok)
                     {
-                        Console.Error.WriteLine($"[ORCH] Executor retry failed: {retryRes.Error}");
+                        Log($"[ORCH] Retry failed on tier={tier.Name}: {retryRes.Error}", opts.Verbose);
                         break;
                     }
+
                     lastExecutorReport = retryRes.Text;
                     if (!string.IsNullOrEmpty(retryRes.SessionId))
                     {
-                        currentExecSession = retryRes.SessionId;
+                        currentSessionId = retryRes.SessionId;
                     }
+                }
+
+                if (verifyPassed)
+                {
+                    break;
+                }
+
+                if (tierIdx + 1 < workers.Count)
+                {
+                    Log($"[ORCH] Escalating from tier '{tier.Name}' to '{workers[tierIdx + 1].Name}'.", opts.Verbose);
                 }
             }
 
             if (!verifyPassed)
             {
+                if (!hadAnyWorkerRun && workers.All(w => string.Equals(w.Provider, "openai", StringComparison.OrdinalIgnoreCase)))
+                {
+                    finalStatus = "EXECUTOR_ERROR";
+                    break;
+                }
+
                 if (replanCount >= maxReplans)
                 {
                     finalStatus = "FAILED_VERIFY_EXHAUSTED";
@@ -236,7 +517,6 @@ public static class RunnerCommand
                 }
 
                 replanCount++;
-                Log($"[ORCH] Circuit breaker tripped -> Phase 2b: REPLAN {replanCount}/{maxReplans} (model={plannerModel})", opts.Verbose);
                 var replanPrompt = BuildReplanPrompt(
                     opts.Task,
                     plan,
@@ -245,20 +525,19 @@ public static class RunnerCommand
                     ProcessRunner.GetGitDiff(cwd, 12000),
                     reviewFindings: null);
 
-                var replanRes = InvokeClaude(
-                    opts.ClaudeBin,
-                    replanPrompt,
+                var replanRes = InvokePlannerReplan(
+                    opts,
                     plannerModel,
-                    effort,
-                    disallowedTools: new[] { "Edit", "Write", "NotebookEdit", "Agent" },
-                    permissionMode: null,
-                    maxTurns: null,
-                    resumeSessionId: null,
+                    replanEffort,
+                    replanPrompt,
+                    ref plannerSessionId,
                     cwd,
-                    timeoutSec: 300,
-                    opts.Verbose);
+                    leanMode,
+                    replanCount,
+                    maxReplans,
+                    ref totalCost,
+                    costTrail);
 
-                totalCost += replanRes.CostUsd;
                 if (!replanRes.Ok)
                 {
                     Console.Error.WriteLine($"[ORCH] Re-planner failed: {replanRes.Error}");
@@ -271,41 +550,51 @@ public static class RunnerCommand
                 {
                     verifyCmd = plan.VerifyCmd;
                 }
+                // After an Opus replan, jump directly to the strongest worker tier.
+                startTierIndex = workers.Count - 1;
                 continue;
             }
 
-            // Verification passed — run independent read-only review unless disabled.
-            if (opts.NoReview)
+            // Verification passed — decide whether to run independent review.
+            var diffSummary = ProcessRunner.GetGitDiffSummary(cwd);
+            if (!ShouldRunReview(reviewMode, !string.IsNullOrWhiteSpace(verifyCmd), replanCount, diffSummary, out var skipReason))
             {
+                Log($"[ORCH] Skipping review ({skipReason}).", opts.Verbose);
                 finalStatus = "DONE";
                 reviewVerdict = "SKIPPED";
                 break;
             }
 
-            reviewAttempted = true;
-            Log($"[ORCH] Phase 3: REVIEW (model={reviewerModel}, read-only)", opts.Verbose);
-            var revPrompt = BuildReviewPrompt(
-                opts.Task,
-                plan,
-                ProcessRunner.GetGitDiffStat(cwd),
-                ProcessRunner.GetGitDiff(cwd, 16000),
-                lastVerifyOutput,
-                lastExecutorReport);
+            var diffText = ProcessRunner.GetGitDiff(cwd, 16000);
+            var diffTruncated = diffText.EndsWith("...[diff truncated]", StringComparison.Ordinal);
+            var reviewTools = leanMode ? (diffTruncated ? "Read,Grep,Glob" : string.Empty) : null;
 
+            Log($"[ORCH] Phase 3: REVIEW (model={reviewerModel}, effort={reviewEffort ?? "default"}, tools={(reviewTools is null ? "default" : (reviewTools.Length == 0 ? "none" : reviewTools))})", opts.Verbose);
             var revRes = InvokeClaude(
                 opts.ClaudeBin,
-                revPrompt,
+                BuildReviewPrompt(
+                    opts.Task,
+                    plan,
+                    ProcessRunner.GetGitDiffStat(cwd),
+                    diffText,
+                    lastVerifyOutput,
+                    lastExecutorReport),
                 reviewerModel,
-                effort,
+                reviewEffort,
                 disallowedTools: new[] { "Edit", "Write", "NotebookEdit", "Agent" },
                 permissionMode: null,
                 maxTurns: null,
                 resumeSessionId: null,
                 cwd,
                 timeoutSec: 300,
-                opts.Verbose);
+                opts.Verbose,
+                systemPrompt: leanMode ? LeanReviewerSystemPrompt : null,
+                allowedBuiltinTools: reviewTools,
+                leanMode: leanMode,
+                allowMcp: opts.AllowMcp);
 
             totalCost += revRes.CostUsd;
+            costTrail.Add(($"Review({reviewerModel})", revRes.CostUsd));
             if (!revRes.Ok)
             {
                 Console.Error.WriteLine($"[ORCH] Reviewer failed: {revRes.Error}");
@@ -343,20 +632,19 @@ public static class RunnerCommand
                 ProcessRunner.GetGitDiff(cwd, 12000),
                 reviewFindings: review.Findings.Count > 0 ? string.Join("\n", review.Findings.Select(f => "- " + f)) : revRes.Text);
 
-            var revReplanRes = InvokeClaude(
-                opts.ClaudeBin,
-                reviewReplanPrompt,
+            var revReplanRes = InvokePlannerReplan(
+                opts,
                 plannerModel,
-                effort,
-                disallowedTools: new[] { "Edit", "Write", "NotebookEdit", "Agent" },
-                permissionMode: null,
-                maxTurns: null,
-                resumeSessionId: null,
+                replanEffort,
+                reviewReplanPrompt,
+                ref plannerSessionId,
                 cwd,
-                timeoutSec: 300,
-                opts.Verbose);
+                leanMode,
+                replanCount,
+                maxReplans,
+                ref totalCost,
+                costTrail);
 
-            totalCost += revReplanRes.CostUsd;
             if (!revReplanRes.Ok)
             {
                 Console.Error.WriteLine($"[ORCH] Review re-planner failed: {revReplanRes.Error}");
@@ -369,11 +657,279 @@ public static class RunnerCommand
             {
                 verifyCmd = plan.VerifyCmd;
             }
+            startTierIndex = workers.Count - 1;
         }
 
-        _ = reviewAttempted;
-        PrintSummary(finalStatus, replanCount, maxReplans, reviewVerdict, totalCost, cwd);
+        PrintSummary(finalStatus, replanCount, maxReplans, reviewVerdict, totalCost, cwd, costTrail);
         return finalStatus == "DONE" ? 0 : 1;
+    }
+
+    private static ClaudeInvocationResult InvokePlannerReplan(
+        RunOptions opts,
+        string plannerModel,
+        string? replanEffort,
+        string replanPrompt,
+        ref string plannerSessionId,
+        string cwd,
+        bool leanMode,
+        int replanCount,
+        int maxReplans,
+        ref double totalCost,
+        List<(string Label, double CostUsd)> costTrail)
+    {
+        var warmResume = !string.IsNullOrEmpty(plannerSessionId);
+        Log($"[ORCH] Circuit breaker -> Phase 2b: REPLAN {replanCount}/{maxReplans} (model={plannerModel}, effort={replanEffort ?? "default"}, warm_resume={warmResume})", opts.Verbose);
+
+        var res = InvokeClaude(
+            opts.ClaudeBin,
+            replanPrompt,
+            plannerModel,
+            replanEffort,
+            disallowedTools: new[] { "Edit", "Write", "NotebookEdit", "Agent" },
+            permissionMode: null,
+            maxTurns: null,
+            resumeSessionId: warmResume ? plannerSessionId : null,
+            cwd,
+            timeoutSec: 300,
+            opts.Verbose,
+            systemPrompt: (leanMode && !warmResume) ? LeanPlannerSystemPrompt : null,
+            allowedBuiltinTools: leanMode ? "Read,Grep,Glob" : null,
+            leanMode: leanMode,
+            allowMcp: opts.AllowMcp);
+
+        totalCost += res.CostUsd;
+        costTrail.Add((warmResume ? $"ReplanWarm({plannerModel})" : $"Replan({plannerModel})", res.CostUsd));
+
+        if (!res.Ok && warmResume)
+        {
+            Log($"[ORCH] Warm resume replan failed ({res.Error}); retrying cold replan.", opts.Verbose);
+            res = InvokeClaude(
+                opts.ClaudeBin,
+                replanPrompt,
+                plannerModel,
+                replanEffort,
+                disallowedTools: new[] { "Edit", "Write", "NotebookEdit", "Agent" },
+                permissionMode: null,
+                maxTurns: null,
+                resumeSessionId: null,
+                cwd,
+                timeoutSec: 300,
+                opts.Verbose,
+                systemPrompt: leanMode ? LeanPlannerSystemPrompt : null,
+                allowedBuiltinTools: leanMode ? "Read,Grep,Glob" : null,
+                leanMode: leanMode,
+                allowMcp: opts.AllowMcp);
+            totalCost += res.CostUsd;
+            costTrail.Add(($"ReplanCold({plannerModel})", res.CostUsd));
+        }
+
+        if (res.Ok && !string.IsNullOrEmpty(res.SessionId))
+        {
+            plannerSessionId = res.SessionId;
+        }
+        return res;
+    }
+
+    private static List<WorkerTier> BuildWorkerLadder(
+        EscalationProfile? profile,
+        string fallbackExecutorModel,
+        int fallbackMaxTurns,
+        int fallbackMaxFailures,
+        RunOptions opts)
+    {
+        List<WorkerTier> ladder;
+        if (profile is not null && profile.Workers.Count > 0)
+        {
+            ladder = profile.Workers.Select(w => w.Clone()).ToList();
+        }
+        else
+        {
+            ladder = new List<WorkerTier>
+            {
+                new()
+                {
+                    Name = fallbackExecutorModel,
+                    Provider = "claude",
+                    Model = fallbackExecutorModel,
+                    MaxTurns = fallbackMaxTurns,
+                    MaxFailures = fallbackMaxFailures,
+                },
+            };
+        }
+
+        foreach (var tier in ladder)
+        {
+            if (string.Equals(tier.Provider, "openai", StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(tier.Name, "local", StringComparison.OrdinalIgnoreCase))
+            {
+                if (!string.IsNullOrWhiteSpace(opts.LocalUrl))
+                {
+                    tier.BaseUrl = opts.LocalUrl.Trim();
+                }
+                if (!string.IsNullOrWhiteSpace(opts.LocalModel))
+                {
+                    tier.Model = opts.LocalModel.Trim();
+                }
+                if (!string.IsNullOrWhiteSpace(opts.LocalApiKeyFile))
+                {
+                    tier.ApiKeyFile = opts.LocalApiKeyFile.Trim();
+                }
+            }
+            if (opts.ExecutorMaxTurns.HasValue && ladder.Count == 1)
+            {
+                tier.MaxTurns = opts.ExecutorMaxTurns.Value;
+            }
+            if (opts.ExecutorModel is not null && ladder.Count == 1 && string.Equals(tier.Provider, "claude", StringComparison.OrdinalIgnoreCase))
+            {
+                tier.Model = opts.ExecutorModel;
+                tier.Name = opts.ExecutorModel;
+            }
+        }
+
+        return ladder;
+    }
+
+    private static WorkerExecResult RunWorkerTier(
+        WorkerTier tier,
+        string prompt,
+        RunOptions opts,
+        string verifyCmd,
+        string cwd,
+        bool leanMode,
+        out OpenAiWorkerSession? openAiSession)
+    {
+        openAiSession = null;
+        if (string.Equals(tier.Provider, "openai", StringComparison.OrdinalIgnoreCase))
+        {
+            openAiSession = new OpenAiWorkerSession(tier, cwd, opts.Verbose);
+            return openAiSession.Send(prompt);
+        }
+
+        return InvokeClaudeAsWorker(tier, prompt, opts, verifyCmd, cwd, leanMode, resumeSessionId: null);
+    }
+
+    private static WorkerExecResult InvokeClaudeAsWorker(
+        WorkerTier tier,
+        string prompt,
+        RunOptions opts,
+        string verifyCmd,
+        string cwd,
+        bool leanMode,
+        string? resumeSessionId)
+    {
+        Dictionary<string, string?>? envOverrides = null;
+        if (!string.IsNullOrWhiteSpace(tier.BaseUrl))
+        {
+            envOverrides = new Dictionary<string, string?>
+            {
+                ["ANTHROPIC_BASE_URL"] = tier.BaseUrl.Trim(),
+            };
+            if (!string.IsNullOrWhiteSpace(tier.ApiKeyEnv))
+            {
+                var key = Environment.GetEnvironmentVariable(tier.ApiKeyEnv);
+                if (!string.IsNullOrWhiteSpace(key))
+                {
+                    envOverrides["ANTHROPIC_AUTH_TOKEN"] = key.Trim();
+                }
+            }
+            if (tier.DisableBetas)
+            {
+                envOverrides["CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS"] = "1";
+            }
+        }
+
+        var hasVerify = !string.IsNullOrWhiteSpace(verifyCmd);
+        var execTools = leanMode
+            ? (hasVerify ? "Read,Edit,Write,Grep,Glob" : "Read,Edit,Write,Grep,Glob,Bash")
+            : null;
+
+        var res = InvokeClaude(
+            opts.ClaudeBin,
+            prompt,
+            tier.Model,
+            effort: opts.NoEffort ? null : tier.Effort,
+            disallowedTools: new[] { "Agent" },
+            permissionMode: opts.PermissionMode,
+            maxTurns: tier.MaxTurns > 0 ? tier.MaxTurns : opts.ExecutorMaxTurns,
+            resumeSessionId: resumeSessionId,
+            cwd,
+            timeoutSec: tier.TimeoutSec > 0 ? tier.TimeoutSec : 600,
+            opts.Verbose,
+            systemPrompt: (leanMode && resumeSessionId is null) ? LeanExecutorSystemPrompt : null,
+            allowedBuiltinTools: execTools,
+            leanMode: leanMode,
+            allowMcp: opts.AllowMcp,
+            envOverrides: envOverrides);
+
+        return new WorkerExecResult(res.Ok, Unavailable: false, res.Text, res.SessionId, res.CostUsd, res.Error, Turns: 0);
+    }
+
+    public static bool ShouldRunReview(
+        string reviewMode,
+        bool hasVerifyCmd,
+        int replanCount,
+        GitDiffSummary diffSummary,
+        out string skipReason)
+    {
+        skipReason = string.Empty;
+        if (string.Equals(reviewMode, "never", StringComparison.OrdinalIgnoreCase))
+        {
+            skipReason = "review disabled";
+            return false;
+        }
+        if (!string.Equals(reviewMode, "auto", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        if (!hasVerifyCmd)
+        {
+            return true;
+        }
+        if (replanCount > 0)
+        {
+            return true;
+        }
+        if (diffSummary.ChangedFiles.Count > 2)
+        {
+            return true;
+        }
+        if (diffSummary.LinesAdded + diffSummary.LinesRemoved > 40)
+        {
+            return true;
+        }
+        if (diffSummary.ChangedFiles.Any(IsTestFile))
+        {
+            return true;
+        }
+
+        skipReason = $"trivial verified diff ({diffSummary.ChangedFiles.Count} file(s), +{diffSummary.LinesAdded}/-{diffSummary.LinesRemoved})";
+        return false;
+    }
+
+    private static bool IsTestFile(string path)
+    {
+        var normalized = path.Replace('\\', '/');
+        var segments = normalized.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        foreach (var seg in segments)
+        {
+            if (seg.Equals("test", StringComparison.OrdinalIgnoreCase) ||
+                seg.Equals("tests", StringComparison.OrdinalIgnoreCase) ||
+                seg.Equals("spec", StringComparison.OrdinalIgnoreCase) ||
+                seg.Equals("specs", StringComparison.OrdinalIgnoreCase) ||
+                seg.Contains("Tests.", StringComparison.OrdinalIgnoreCase) ||
+                seg.Contains(".test.", StringComparison.OrdinalIgnoreCase) ||
+                seg.Contains(".spec.", StringComparison.OrdinalIgnoreCase) ||
+                seg.StartsWith("test_", StringComparison.OrdinalIgnoreCase) ||
+                seg.EndsWith("_test.go", StringComparison.OrdinalIgnoreCase) ||
+                seg.EndsWith("_test.py", StringComparison.OrdinalIgnoreCase) ||
+                seg.EndsWith("Test.cs", StringComparison.OrdinalIgnoreCase) ||
+                seg.EndsWith("Tests.cs", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+        return false;
     }
 
     public static PlanOutput ParsePlanOutput(string text, string? verifyCmdOverride = null)
@@ -453,6 +1009,130 @@ public static class RunnerCommand
         return null;
     }
 
+    private static string ResolveClaudeBin(string configuredBin)
+    {
+        if (!string.Equals(configuredBin, "claude", StringComparison.OrdinalIgnoreCase))
+        {
+            return configuredBin;
+        }
+
+        var envOverride = Environment.GetEnvironmentVariable("CLAUDE_ORCH_CLAUDE_BIN");
+        if (!string.IsNullOrWhiteSpace(envOverride))
+        {
+            return envOverride.Trim();
+        }
+
+        var pathEnv = Environment.GetEnvironmentVariable("PATH") ?? string.Empty;
+        var candidates = OperatingSystem.IsWindows()
+            ? new[] { "claude.exe", "claude.cmd", "claude.bat", "claude" }
+            : new[] { "claude" };
+
+        foreach (var rawDir in pathEnv.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
+        {
+            var dir = rawDir.Trim().Trim('"');
+            if (string.IsNullOrEmpty(dir))
+            {
+                continue;
+            }
+            foreach (var name in candidates)
+            {
+                try
+                {
+                    if (File.Exists(Path.Combine(dir, name)))
+                    {
+                        return configuredBin;
+                    }
+                }
+                catch
+                {
+                    // Ignore unreadable PATH entries.
+                }
+            }
+        }
+
+        if (OperatingSystem.IsWindows())
+        {
+            var found = new List<FileInfo>();
+            var localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            var appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+            var userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+
+            CollectMatches(found, Path.Combine(localAppData, "Claude-Data"), "claude_*", "claude-code", depth: 2);
+            CollectMatches(found, Path.Combine(localAppData, "Packages"), "Claude_*", Path.Combine("LocalCache", "Roaming", "Claude", "claude-code"), depth: 1);
+            CollectMatchesDirect(found, Path.Combine(appData, "Claude", "claude-code"), depth: 1);
+
+            var localBin = Path.Combine(userProfile, ".local", "bin", "claude.exe");
+            try
+            {
+                if (File.Exists(localBin))
+                {
+                    found.Add(new FileInfo(localBin));
+                }
+            }
+            catch
+            {
+                // Ignore inaccessible paths.
+            }
+
+            var latest = found
+                .OrderByDescending(f => f.LastWriteTimeUtc)
+                .FirstOrDefault();
+            if (latest is not null)
+            {
+                return latest.FullName;
+            }
+        }
+
+        return configuredBin;
+    }
+
+    private static void CollectMatches(List<FileInfo> found, string rootDir, string topPattern, string relativeSubDir, int depth)
+    {
+        if (string.IsNullOrEmpty(rootDir) || !Directory.Exists(rootDir))
+        {
+            return;
+        }
+        try
+        {
+            foreach (var top in Directory.EnumerateDirectories(rootDir, topPattern))
+            {
+                CollectMatchesDirect(found, Path.Combine(top, relativeSubDir), depth);
+            }
+        }
+        catch
+        {
+            // Ignore unreadable directories.
+        }
+    }
+
+    private static void CollectMatchesDirect(List<FileInfo> found, string dir, int depth)
+    {
+        if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir))
+        {
+            return;
+        }
+        try
+        {
+            var direct = Path.Combine(dir, "claude.exe");
+            if (File.Exists(direct))
+            {
+                found.Add(new FileInfo(direct));
+            }
+            if (depth <= 0)
+            {
+                return;
+            }
+            foreach (var sub in Directory.EnumerateDirectories(dir))
+            {
+                CollectMatchesDirect(found, sub, depth - 1);
+            }
+        }
+        catch
+        {
+            // Ignore unreadable directories.
+        }
+    }
+
     private static ClaudeInvocationResult InvokeClaude(
         string claudeBin,
         string prompt,
@@ -464,14 +1144,39 @@ public static class RunnerCommand
         string? resumeSessionId,
         string cwd,
         int timeoutSec,
-        bool verbose)
+        bool verbose,
+        string? systemPrompt = null,
+        string? allowedBuiltinTools = null,
+        bool leanMode = true,
+        bool allowMcp = false,
+        IReadOnlyDictionary<string, string?>? envOverrides = null)
     {
+        var resolvedBin = ResolveClaudeBin(claudeBin);
         var args = new List<string>
         {
             "-p",
             "--output-format", "json",
             "--model", model,
         };
+
+        if (leanMode)
+        {
+            args.Add("--disable-slash-commands");
+            if (!allowMcp)
+            {
+                args.Add("--strict-mcp-config");
+            }
+            if (systemPrompt is not null)
+            {
+                args.Add("--system-prompt");
+                args.Add(systemPrompt);
+            }
+            if (allowedBuiltinTools is not null)
+            {
+                args.Add("--tools");
+                args.Add(allowedBuiltinTools);
+            }
+        }
 
         if (!string.IsNullOrWhiteSpace(effort))
         {
@@ -500,20 +1205,18 @@ public static class RunnerCommand
         if (disallowedTools.Count > 0)
         {
             args.Add("--disallowedTools");
-            args.AddRange(disallowedTools);
+            args.Add(string.Join(",", disallowedTools));
         }
-
-        args.Add(prompt);
 
         if (verbose)
         {
-            Console.Error.WriteLine($"[ORCH] exec: {claudeBin} {string.Join(' ', args.Take(args.Count - 1))} <prompt:{prompt.Length} chars>");
+            Console.Error.WriteLine($"[ORCH] exec: {resolvedBin} {string.Join(' ', args)} <stdin:{prompt.Length} chars>");
         }
 
         ProcessResult proc;
         try
         {
-            proc = ProcessRunner.RunProcess(claudeBin, args, cwd, stdin: null, timeoutSec);
+            proc = ProcessRunner.RunProcess(resolvedBin, args, cwd, stdin: prompt, timeoutSec, envOverrides);
         }
         catch (Exception ex)
         {
@@ -527,8 +1230,8 @@ public static class RunnerCommand
 
         if (proc.ExitCode != 0)
         {
-            var err = string.IsNullOrWhiteSpace(proc.StdErr) ? proc.StdOut : proc.StdErr;
-            return new ClaudeInvocationResult(false, string.Empty, string.Empty, 0, $"exit {proc.ExitCode}: {ProcessRunner.Truncate(err, 800)}");
+            var err = FormatNonZeroClaudeError(proc);
+            return new ClaudeInvocationResult(false, string.Empty, string.Empty, 0, $"exit {proc.ExitCode}: {err}");
         }
 
         try
@@ -560,20 +1263,60 @@ public static class RunnerCommand
         }
     }
 
-    private static string BuildPlanPrompt(string task, string? verifyCmdOverride)
+    private static string FormatNonZeroClaudeError(ProcessResult proc)
+    {
+        if (!string.IsNullOrWhiteSpace(proc.StdOut))
+        {
+            try
+            {
+                if (JsonNode.Parse(proc.StdOut) is JsonObject obj)
+                {
+                    var result = obj["result"] is JsonValue rv && rv.TryGetValue<string>(out var rs) ? rs : null;
+                    if (!string.IsNullOrWhiteSpace(result))
+                    {
+                        var apiErr = obj["api_error"] is JsonValue av && av.TryGetValue<string>(out var a) ? a : null;
+                        return string.IsNullOrWhiteSpace(apiErr)
+                            ? ProcessRunner.Truncate(result, 800)
+                            : $"{ProcessRunner.Truncate(result, 700)} ({apiErr})";
+                    }
+                }
+            }
+            catch (JsonException)
+            {
+                // Fall back to raw stderr/stdout below.
+            }
+        }
+
+        var fallback = string.IsNullOrWhiteSpace(proc.StdErr) ? proc.StdOut : proc.StdErr;
+        return ProcessRunner.Truncate(fallback, 800);
+    }
+
+    private static string BuildPlanPrompt(string task, string? verifyCmdOverride, string trackedFiles, string initialVerifyNote)
     {
         var verifyNote = string.IsNullOrWhiteSpace(verifyCmdOverride)
             ? "Choose the single best deterministic verification command for this repo (e.g. dotnet test, pytest -q, npm test)."
             : $"Use this exact verify_cmd: `{verifyCmdOverride}`.";
 
-        return $$"""
-            You are the read-only Planner in a two-phase planner/executor harness.
-            Explore the repository with read-only tools ONLY. Do not modify any files.
-            {{verifyNote}}
-
-            Task:
-            {{task}}
-
+        var sb = new StringBuilder();
+        sb.AppendLine("You are the read-only Planner in a two-phase planner/executor harness.");
+        sb.AppendLine("Explore the repository with read-only tools ONLY. Do not modify any files.");
+        sb.AppendLine(verifyNote);
+        if (!string.IsNullOrWhiteSpace(trackedFiles))
+        {
+            sb.AppendLine();
+            sb.AppendLine("Tracked files:");
+            sb.AppendLine(trackedFiles);
+        }
+        if (!string.IsNullOrWhiteSpace(initialVerifyNote))
+        {
+            sb.AppendLine();
+            sb.AppendLine(initialVerifyNote);
+        }
+        sb.AppendLine();
+        sb.AppendLine("Task:");
+        sb.AppendLine(task);
+        sb.AppendLine();
+        sb.AppendLine("""
             Respond with ONLY a fenced JSON block matching this shape:
             ```json
             {
@@ -588,12 +1331,45 @@ public static class RunnerCommand
             }
             ```
             If the task is purely a question/explanation requiring zero file changes, set `"mode": "answer"` and put the full answer in `"direct_answer"`.
-            """;
+            """);
+        return sb.ToString();
     }
 
-    private static string BuildExecutorPrompt(string task, PlanOutput plan, string verifyCmd)
+    private static string BuildAdaptiveWorkerPrompt(string task, string verifyCmd, string trackedFiles, string initialVerifyNote)
+    {
+        var sb = new StringBuilder();
+        sb.AppendLine("You are the Executor. Fix the task cleanly with minimal edits.");
+        if (!string.IsNullOrWhiteSpace(trackedFiles))
+        {
+            sb.AppendLine();
+            sb.AppendLine("Tracked files:");
+            sb.AppendLine(trackedFiles);
+        }
+        if (!string.IsNullOrWhiteSpace(initialVerifyNote))
+        {
+            sb.AppendLine();
+            sb.AppendLine(initialVerifyNote);
+        }
+        sb.AppendLine();
+        sb.AppendLine("Task:");
+        sb.AppendLine(task);
+        if (!string.IsNullOrWhiteSpace(verifyCmd))
+        {
+            sb.AppendLine();
+            sb.AppendLine($"Do NOT run shell or test commands yourself — the external harness runs `{verifyCmd}` automatically right after your edits.");
+        }
+        sb.AppendLine("Apply the minimal edits and briefly summarize what you changed.");
+        return sb.ToString();
+    }
+
+    private static string BuildExecutorPrompt(string task, PlanOutput plan, string verifyCmd, bool leanMode)
     {
         var planJson = JsonSerializer.Serialize(plan, StateStore.JsonOptions);
+        var verifyLine = string.IsNullOrWhiteSpace(verifyCmd)
+            ? string.Empty
+            : (leanMode
+                ? $"Do NOT run shell or test commands yourself — the external harness runs `{verifyCmd}` automatically right after your edits."
+                : $"Verification command (will also be checked externally): `{verifyCmd}`");
         return $"""
             You are the Executor. Implement the following approved plan faithfully and cleanly.
             Keep changes minimal and scoped to the plan.
@@ -606,14 +1382,17 @@ public static class RunnerCommand
             {planJson}
             ```
 
-            {(string.IsNullOrWhiteSpace(verifyCmd) ? string.Empty : $"Verification command (will also be checked externally): `{verifyCmd}`")}
+            {verifyLine}
 
-            Apply the changes and run verification. Summarize what you changed and the verification result.
+            Apply the changes and summarize what you changed.
             """;
     }
 
-    private static string BuildRetryPrompt(string verifyCmd, string verifyOutput, int attempt, int maxFailures)
+    private static string BuildRetryPrompt(string verifyCmd, string verifyOutput, int attempt, int maxFailures, bool leanMode)
     {
+        var runNote = leanMode
+            ? $"Do NOT run `{verifyCmd}` yourself — the external harness will re-run it immediately after your edit."
+            : $"Re-run `{verifyCmd}`.";
         return $"""
             Verification failed (attempt {attempt}/{maxFailures}) on `{verifyCmd}`:
 
@@ -621,7 +1400,7 @@ public static class RunnerCommand
             {ProcessRunner.Truncate(verifyOutput, 2500)}
             ```
 
-            Fix the root cause with a minimal edit and re-run `{verifyCmd}`. This is your last attempt before control returns to the planner.
+            Fix the root cause with a minimal edit. {runNote}
             """;
     }
 
@@ -748,7 +1527,14 @@ public static class RunnerCommand
         return $"exit code {res.ExitCode}\n{combined.Trim()}";
     }
 
-    private static void PrintSummary(string status, int replans, int maxReplans, string reviewVerdict, double totalCost, string cwd)
+    private static void PrintSummary(
+        string status,
+        int replans,
+        int maxReplans,
+        string reviewVerdict,
+        double totalCost,
+        string cwd,
+        List<(string Label, double CostUsd)> costTrail)
     {
         Console.WriteLine();
         Console.WriteLine("=== claude-orch summary ===");
@@ -756,6 +1542,10 @@ public static class RunnerCommand
         Console.WriteLine($"Replans:        {replans}/{maxReplans}");
         Console.WriteLine($"Review verdict: {reviewVerdict}");
         Console.WriteLine($"Est. cost USD:  ${totalCost:F4}");
+        if (costTrail.Count > 0)
+        {
+            Console.WriteLine($"Breakdown:      {string.Join(" -> ", costTrail.Select(c => $"{c.Label}=${c.CostUsd:F4}"))}");
+        }
         var stat = ProcessRunner.GetGitDiffStat(cwd);
         if (!string.IsNullOrEmpty(stat))
         {
@@ -797,6 +1587,15 @@ public static class RunnerCommand
                 case "--cwd" when i + 1 < args.Length:
                     opts.Cwd = args[++i];
                     break;
+                case "--profile" when i + 1 < args.Length:
+                    opts.Profile = args[++i];
+                    break;
+                case "--strategy" when i + 1 < args.Length:
+                    opts.Strategy = args[++i];
+                    break;
+                case "--review" when i + 1 < args.Length:
+                    opts.ReviewMode = args[++i];
+                    break;
                 case "--planner-model" when i + 1 < args.Length:
                     opts.PlannerModel = args[++i];
                     break;
@@ -808,6 +1607,24 @@ public static class RunnerCommand
                     break;
                 case "--verify-cmd" when i + 1 < args.Length:
                     opts.VerifyCmd = args[++i];
+                    break;
+                case "--plan-effort" when i + 1 < args.Length:
+                    opts.PlanEffort = args[++i];
+                    break;
+                case "--replan-effort" when i + 1 < args.Length:
+                    opts.ReplanEffort = args[++i];
+                    break;
+                case "--review-effort" when i + 1 < args.Length:
+                    opts.ReviewEffort = args[++i];
+                    break;
+                case "--local-url" when i + 1 < args.Length:
+                    opts.LocalUrl = args[++i];
+                    break;
+                case "--local-model" when i + 1 < args.Length:
+                    opts.LocalModel = args[++i];
+                    break;
+                case "--local-api-key-file" when i + 1 < args.Length:
+                    opts.LocalApiKeyFile = args[++i];
                     break;
                 case "--max-failures" when i + 1 < args.Length:
                     if (!int.TryParse(args[++i], out var mf) || mf < 1)
@@ -845,6 +1662,12 @@ public static class RunnerCommand
                 case "--no-review":
                     opts.NoReview = true;
                     break;
+                case "--full-prompt":
+                    opts.FullPrompt = true;
+                    break;
+                case "--allow-mcp":
+                    opts.AllowMcp = true;
+                    break;
                 case "--dry-run":
                     opts.DryRun = true;
                     break;
@@ -878,18 +1701,29 @@ public static class RunnerCommand
             Options:
               -f, --file PATH              Read task prompt from file
               --cwd PATH                   Working directory (default: current directory)
+              --profile NAME               Escalation profile (see `claude-orch ctl profiles`)
+              --strategy MODE              plan-first | adaptive (default: plan-first)
+              --review MODE                always | auto | never (default: always)
               --planner-model MODEL        Planner model alias/ID (default from config or opus)
               --executor-model MODEL       Executor model alias/ID (default from config or sonnet)
               --reviewer-model MODEL       Reviewer model alias/ID (default from config or opus)
               --verify-cmd CMD             Override verification command
-              --max-failures N             Consecutive failures before replan (default: 2)
+              --plan-effort LEVEL          Planner effort (default: medium)
+              --replan-effort LEVEL        Replanner effort (default: high)
+              --review-effort LEVEL        Reviewer effort (default: low)
+              --max-failures N             Consecutive failures before replan/escalation (default: 2)
               --max-replans N              Max planner replans (default: 3)
               --executor-max-turns N       Max turns per executor run (default: 30)
               --permission-mode MODE       Claude permission mode (default: acceptEdits)
+              --local-url URL              Override local OpenAI-compatible base URL
+              --local-model MODEL          Override local OpenAI-compatible model ID
+              --local-api-key-file PATH    Read local worker API key from file
+              --full-prompt                Disable lean --system-prompt and minimal --tools
+              --allow-mcp                  Keep MCP servers enabled in lean mode
               --no-effort                  Omit --effort (recommended for LiteLLM/older Bedrock)
-              --no-review                  Skip independent review phase
+              --no-review                  Alias for --review never
               --dry-run                    Run planner only and print JSON plan
-              --claude-bin PATH            Path to claude CLI (default: claude)
+              --claude-bin PATH            Path to claude CLI (auto-discovers Desktop CLI on Windows)
               --verbose                    Verbose logging to stderr
             """);
     }

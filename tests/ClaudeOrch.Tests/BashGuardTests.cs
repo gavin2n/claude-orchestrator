@@ -81,6 +81,7 @@ public sealed class BashGuardTests
     [InlineData("Copy-Item a.cs b.cs")]
     [InlineData("Move-Item a.cs b.cs")]
     [InlineData("robocopy src dst")]
+    [InlineData("& \"Set-Content\" -Path foo.txt -Value bar")]
     public void CheckReadOnlyBash_BlocksMutatingCommands(string command)
     {
         var (allowed, _) = BashGuard.CheckReadOnlyBash(command);
@@ -116,6 +117,7 @@ public sealed class BashGuardTests
     [InlineData("go test ./...", "", true)]
     [InlineData("cargo clippy", "", true)]
     [InlineData("git status && pytest -q", "", true)]
+    [InlineData("& \"C:\\Users\\Admin\\.dotnet\\dotnet.exe\" test", "", true)]
     [InlineData("scripts/verify.sh", "scripts/verify.sh", true)]
     [InlineData("grep -rn missing src/", "", false)]
     [InlineData("rg pattern src/", "", false)]

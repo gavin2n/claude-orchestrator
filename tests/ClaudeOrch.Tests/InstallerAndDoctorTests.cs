@@ -94,6 +94,13 @@ public sealed class InstallerAndDoctorTests : IDisposable
 
         var preGroups = parsed["hooks"]!["PreToolUse"]!.AsArray();
         Assert.Equal(2, preGroups.Count); // 1 user hook + 1 claude-orch hook
+        var orchPreGroup = preGroups[1]!.AsObject();
+        Assert.Contains("PowerShell", orchPreGroup["matcher"]!.GetValue<string>());
+        var orchHookCmd = orchPreGroup["hooks"]![0]!["command"]!.GetValue<string>();
+        if (OperatingSystem.IsWindows() && !_exePath.Contains(' '))
+        {
+            Assert.False(orchHookCmd.StartsWith('"'), $"Expected unquoted PowerShell-safe hook command, got: {orchHookCmd}");
+        }
 
         // Verify all rendered agent/skill files exist
         Assert.True(File.Exists(Path.Combine(_claudeDir, "agents", "orch-planner.md")));
@@ -102,10 +109,11 @@ public sealed class InstallerAndDoctorTests : IDisposable
         Assert.True(File.Exists(Path.Combine(_claudeDir, "skills", "orch", "SKILL.md")));
         Assert.True(File.Exists(Path.Combine(_claudeDir, "skills", "orch-off", "SKILL.md")));
 
-        // Verify doctor passes
+        // Verify doctor passes and does not leak smoke-test events into logs
         var doctor = ProcessRunner.RunProcess(_exePath, new[] { "ctl", "doctor", "--claude-dir", _claudeDir }, _tempDir);
         Assert.Equal(0, doctor.ExitCode);
         Assert.Contains("Doctor check passed.", doctor.StdOut);
+        Assert.False(File.Exists(Path.Combine(_tempDir, "logs", "events.jsonl")));
 
         // Uninstall preserves custom hook and theme, removes orchestrator files
         var un = ProcessRunner.RunProcess(_exePath, new[] { "uninstall", "--target-dir", _claudeDir }, _tempDir);

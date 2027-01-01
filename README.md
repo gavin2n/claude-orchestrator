@@ -66,6 +66,8 @@ cd claude-orchestrator
 git clone https://github.com/gavin2n/claude-orchestrator.git claude-orchestrator
 cd claude-orchestrator
 .\install.ps1
+# If scripts are blocked by PowerShell execution policy:
+powershell -ExecutionPolicy Bypass -File .\install.ps1
 ```
 
 Then restart Claude Code (or Desktop) and run:
@@ -131,6 +133,7 @@ export CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS=1
 ```bash
 claude-orch ctl status [--session ID] [--json]
 claude-orch ctl doctor [--claude-dir PATH]
+claude-orch ctl profiles
 claude-orch ctl set-plan --verify-cmd "dotnet test" [--replan]
 claude-orch ctl off
 ```
@@ -139,15 +142,32 @@ claude-orch ctl off
 ```bash
 claude-orch run "Refactor payment retries and add tests" \
   --cwd /path/to/repo \
+  --profile balanced \
   --verify-cmd "dotnet test" \
   --max-failures 2 \
   --max-replans 3
 
+# Lean adaptive escalation (stretches Claude Pro quota):
+claude-orch run --profile pro-saver --verify-cmd "dotnet test" "Fix the failing tests"
+
+# Local OpenAI-compatible worker (e.g. Qwen4 / Gemma4) -> Haiku -> Sonnet -> Opus replan:
+claude-orch run --profile local-first \
+  --local-url http://127.0.0.1:8080/v1 \
+  --local-model qwen4-35b \
+  --local-api-key-file /path/to/.api-key \
+  --verify-cmd "dotnet test" \
+  "Fix the failing tests"
+
+# DeepSeek worker -> Sonnet -> Opus replan (uses DEEPSEEK_API_KEY):
+claude-orch run --profile deepseek-first --verify-cmd "pytest -q" "Fix the failing tests"
+
 # LiteLLM / Bedrock friendly flags:
-claude-orch run --no-effort --planner-model opus --executor-model sonnet --dry-run "Investigate timeout bug"
+claude-orch run --no-effort --full-prompt --planner-model opus --executor-model sonnet --dry-run "Investigate timeout bug"
 ```
 
-Notice `claude-orch run` intentionally avoids `--json-schema` and parses fenced JSON blocks with plain-text fallback so it works cleanly behind Bedrock and LiteLLM proxies.
+By default `claude-orch run` runs in **lean mode** (`--system-prompt` replacing the full default prompt, `--strict-mcp-config`, `--disable-slash-commands`, minimal `--tools` per phase, free preflight `git ls-files` + `verify_cmd`, tiered effort `medium`/`high`/`low`, and warm `--resume` Opus replanning). Pass `--full-prompt` to opt out, or `--review auto` / `--review never` to control independent review.
+
+It intentionally avoids `--json-schema` and passes prompts over stdin with comma-joined `--disallowedTools` (works on Claude Code `2.1.358+`, Bedrock, LiteLLM, and Windows without 32KB CLI arg limits). On Windows, it auto-discovers Claude Desktop's bundled `claude.exe` when `claude` isn't on `PATH`.
 
 ---
 

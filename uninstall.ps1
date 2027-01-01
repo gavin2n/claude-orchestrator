@@ -26,7 +26,17 @@ $BinPath = Join-Path $ClaudeDir "orchestrator\bin\claude-orch.exe"
 if (Test-Path $BinPath) {
     & $BinPath uninstall @args
 } else {
-    dotnet run --project (Join-Path $ScriptDir "src\ClaudeOrch\ClaudeOrch.csproj") -c Release -- uninstall @args
+    $DotnetCmd = Get-Command dotnet -ErrorAction SilentlyContinue
+    if ($DotnetCmd) {
+        $Dotnet = $DotnetCmd.Source
+    } elseif ($env:DOTNET_ROOT -and (Test-Path (Join-Path $env:DOTNET_ROOT "dotnet.exe"))) {
+        $Dotnet = Join-Path $env:DOTNET_ROOT "dotnet.exe"
+    } elseif (Test-Path (Join-Path $env:USERPROFILE ".dotnet\dotnet.exe")) {
+        $Dotnet = Join-Path $env:USERPROFILE ".dotnet\dotnet.exe"
+    } else {
+        throw "dotnet SDK is required (https://dot.net/download)."
+    }
+    & $Dotnet run --project (Join-Path $ScriptDir "src\ClaudeOrch\ClaudeOrch.csproj") -c Release -- uninstall @args
 }
 if ($LASTEXITCODE -ne 0) {
     throw "claude-orch uninstall failed with exit code $LASTEXITCODE"

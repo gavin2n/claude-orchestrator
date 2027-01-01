@@ -1,4 +1,5 @@
 using System.Reflection;
+using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
@@ -17,9 +18,9 @@ public static class InstallCommand
     {
         ("UserPromptSubmit", string.Empty),
         ("SubagentStart", string.Empty),
-        ("PreToolUse", "Edit|Write|NotebookEdit|Bash"),
-        ("PostToolUse", "Edit|Write|NotebookEdit|Bash"),
-        ("PostToolUseFailure", "Bash"),
+        ("PreToolUse", "Edit|Write|NotebookEdit|Bash|PowerShell"),
+        ("PostToolUse", "Edit|Write|NotebookEdit|Bash|PowerShell"),
+        ("PostToolUseFailure", "Bash|PowerShell"),
         ("SubagentStop", "orch-executor"),
         ("SessionEnd", string.Empty),
     };
@@ -253,7 +254,10 @@ public static class InstallCommand
     }
 
     private static string QuoteCommandPath(string path)
-        => path.Contains(' ') ? $"\"{path}\"" : path;
+    {
+        var normalized = OperatingSystem.IsWindows() ? path.Replace('\\', '/') : path;
+        return normalized.Contains(' ') ? $"\"{normalized}\"" : normalized;
+    }
 
     private static string LoadEmbeddedTemplate(string suffix)
     {
@@ -315,7 +319,11 @@ public static class InstallCommand
             hooksObj[eventName] = filtered;
         }
 
-        var json = root.ToJsonString(new JsonSerializerOptions { WriteIndented = true }) + Environment.NewLine;
+        var json = root.ToJsonString(new JsonSerializerOptions
+        {
+            WriteIndented = true,
+            Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
+        }) + Environment.NewLine;
         StateStore.AtomicWriteText(settingsPath, json);
     }
 
@@ -355,7 +363,11 @@ public static class InstallCommand
             root.Remove("hooks");
         }
 
-        var json = root.ToJsonString(new JsonSerializerOptions { WriteIndented = true }) + Environment.NewLine;
+        var json = root.ToJsonString(new JsonSerializerOptions
+        {
+            WriteIndented = true,
+            Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
+        }) + Environment.NewLine;
         StateStore.AtomicWriteText(settingsPath, json);
     }
 

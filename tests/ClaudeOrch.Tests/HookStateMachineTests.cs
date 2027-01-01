@@ -118,6 +118,66 @@ public sealed class HookStateMachineTests : IDisposable
             prompt = "Also handle timeouts",
         });
         Assert.Contains("PLANNING", followup?["hookSpecificOutput"]?["additionalContext"]?.GetValue<string>() ?? string.Empty);
+    }
+
+    [Fact]
+    public void ReadOnlyPlanner_PowerShellTool_DeniesMutating_AllowsReadOnly()
+    {
+        var sid = "ps-guard-session";
+        var deny = RunHook(new
+        {
+            hook_event_name = "PreToolUse",
+            session_id = sid,
+            agent_type = "orch-planner",
+            tool_name = "PowerShell",
+            tool_input = new { command = "Set-Content foo.txt bar" },
+        });
+        Assert.Equal("deny", deny?["hookSpecificOutput"]?["permissionDecision"]?.GetValue<string>());
+
+        var allow = RunHook(new
+        {
+            hook_event_name = "PreToolUse",
+            session_id = sid,
+            agent_type = "orch-planner",
+            tool_name = "PowerShell",
+            tool_input = new { command = "Get-Content foo.txt" },
+        });
+        Assert.Null(allow);
+    }
+
+    [Fact]
+    public void PastedOrchPrompt_Activates_AndSyntheticHandback_DoesNotResetPhase()
+    {
+        var sid = "desktop-pasted-session";
+        var activate = RunHook(new
+        {
+            hook_event_name = "UserPromptSubmit",
+            session_id = sid,
+            prompt = "\n<pasted_content id=\"856a\">\n```\n/orch Fix pricing tests\n```\n*\n</pasted_content id=\"856a\">\n",
+        });
+        Assert.NotNull(activate);
+        Assert.Contains("Active", activate!["hookSpecificOutput"]?["additionalContext"]?.GetValue<string>() ?? string.Empty);
+
+        // Simulate executor starting so phase becomes "executing"
+        RunHook(new
+        {
+            hook_event_name = "SubagentStart",
+            session_id = sid,
+            agent_type = "orch-executor",
+            agent_id = "exec-1",
+        });
+
+        // Synthetic Claude Desktop subagent hand-back should be ignored
+        var handback = RunHook(new
+        {
+            hook_event_name = "UserPromptSubmit",
+            session_id = sid,
+            prompt = "Another Claude session sent a message:\n<agent-message from=\"exec-1\">\n[Subagent hand-back] done\n</agent-message>",
+        });
+        Assert.Null(handback);
+
+        var status = StateStore.LoadSession(sid);
+        Assert.Equal("executing", status.Phase);
 
         // /orch-off releases lock
         RunHook(new { hook_event_name = "UserPromptSubmit", session_id = sid, prompt = "/orch-off" });

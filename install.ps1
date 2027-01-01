@@ -2,7 +2,14 @@ $ErrorActionPreference = "Stop"
 
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 
-if (-not (Get-Command dotnet -ErrorAction SilentlyContinue)) {
+$DotnetCmd = Get-Command dotnet -ErrorAction SilentlyContinue
+if ($DotnetCmd) {
+    $Dotnet = $DotnetCmd.Source
+} elseif ($env:DOTNET_ROOT -and (Test-Path (Join-Path $env:DOTNET_ROOT "dotnet.exe"))) {
+    $Dotnet = Join-Path $env:DOTNET_ROOT "dotnet.exe"
+} elseif (Test-Path (Join-Path $env:USERPROFILE ".dotnet\dotnet.exe")) {
+    $Dotnet = Join-Path $env:USERPROFILE ".dotnet\dotnet.exe"
+} else {
     throw "dotnet SDK is required (https://dot.net/download)."
 }
 
@@ -30,7 +37,7 @@ $PublishDir = Join-Path $ClaudeDir "orchestrator\bin"
 New-Item -ItemType Directory -Force -Path $PublishDir | Out-Null
 
 Write-Host "Publishing claude-orch to $PublishDir ..."
-dotnet publish (Join-Path $ScriptDir "src\ClaudeOrch\ClaudeOrch.csproj") -c Release -o $PublishDir --nologo
+& $Dotnet publish (Join-Path $ScriptDir "src\ClaudeOrch\ClaudeOrch.csproj") -c Release -o $PublishDir --nologo
 if ($LASTEXITCODE -ne 0) {
     throw "dotnet publish failed with exit code $LASTEXITCODE"
 }

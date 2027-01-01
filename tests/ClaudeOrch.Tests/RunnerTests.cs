@@ -1,3 +1,8 @@
+using System.Net;
+using System.Net.Sockets;
+using System.Text;
+using System.Text.Json.Nodes;
+using ClaudeOrch.Commands;
 using ClaudeOrch.Core;
 using Xunit;
 
@@ -54,13 +59,105 @@ public sealed class RunnerTests : IDisposable
 
     private static string WriteMockClaudeScript(string dir)
     {
+        if (OperatingSystem.IsWindows())
+        {
+            var psPath = Path.Combine(dir, "mock-claude.ps1");
+            const string psScript = """
+                $ErrorActionPreference = "Stop"
+                $prompt = [Console]::In.ReadToEnd()
+                $scenario = if ($env:MOCK_SCENARIO) { $env:MOCK_SCENARIO } else { "happy" }
+                $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+                $counterFile = Join-Path $scriptDir "calls-$scenario.txt"
+
+                $count = 0
+                if (Test-Path $counterFile) {
+                    $raw = (Get-Content $counterFile -Raw).Trim()
+                    if ($raw) { $count = [int]$raw }
+                }
+                $count++
+                [System.IO.File]::WriteAllText($counterFile, [string]$count)
+
+                $logFile = Join-Path $scriptDir "args-$scenario.log"
+                $argsLine = (ConvertTo-Json -Compress -InputObject @($args)) + "`n"
+                [System.IO.File]::AppendAllText($logFile, $argsLine)
+
+                $cwd = (Get-Location).Path
+                $verifyCmd = "if exist flag-ok (exit 0) else (exit 1)"
+
+                if ($scenario -eq "answer") {
+                    $resp = '```json' + "`n" + '{"mode":"answer","direct_answer":"It uses a state machine.","summary":"","files":[],"steps":[],"verify_cmd":"","pitfalls":[],"replan_triggers":[]}' + "`n" + '```'
+                    $out = @{ result = $resp; session_id = "s-ans"; total_cost_usd = 0.01 }
+                } elseif ($scenario -eq "happy") {
+                    if ($prompt -like "*read-only Planner*") {
+                        $resp = '```json' + "`n" + '{"mode":"plan","direct_answer":"","summary":"Update app.txt","files":["app.txt"],"steps":["write ok"],"verify_cmd":"' + $verifyCmd + '","pitfalls":[],"replan_triggers":[]}' + "`n" + '```'
+                        $out = @{ result = $resp; session_id = "s-plan"; total_cost_usd = 0.02 }
+                    } elseif ($prompt -like "*Reviewer*") {
+                        $resp = '```json' + "`n" + '{"verdict":"PASS","summary":"Looks good","findings":[]}' + "`n" + '```'
+                        $out = @{ result = $resp; session_id = "s-rev"; total_cost_usd = 0.02 }
+                    } elseif ($prompt -like "*Executor*") {
+                        [System.IO.File]::WriteAllText((Join-Path $cwd "flag-ok"), "ok`n")
+                        [System.IO.File]::WriteAllText((Join-Path $cwd "app.txt"), "updated`n")
+                        $out = @{ result = "Done"; session_id = "s-exec"; total_cost_usd = 0.01 }
+                    } else {
+                        $out = @{ result = "ok"; session_id = "s-x"; total_cost_usd = 0.0 }
+                    }
+                } elseif ($scenario -eq "replan") {
+                    if ($prompt -like "*repairing a plan*") {
+                        $resp = '```json' + "`n" + '{"mode":"plan","direct_answer":"","summary":"Fixed plan","files":["flag-ok"],"steps":["create flag-ok"],"verify_cmd":"' + $verifyCmd + '","pitfalls":["must create flag-ok"],"replan_triggers":[]}' + "`n" + '```'
+                        $out = @{ result = $resp; session_id = "s-replan"; total_cost_usd = 0.03 }
+                    } elseif ($prompt -like "*read-only Planner*") {
+                        $resp = '```json' + "`n" + '{"mode":"plan","direct_answer":"","summary":"Initial plan","files":["app.txt"],"steps":["forget flag"],"verify_cmd":"' + $verifyCmd + '","pitfalls":[],"replan_triggers":[]}' + "`n" + '```'
+                        $out = @{ result = $resp; session_id = "s-plan"; total_cost_usd = 0.02 }
+                    } elseif ($prompt -like "*Reviewer*") {
+                        $resp = '```json' + "`n" + '{"verdict":"PASS","summary":"Approved after replan","findings":[]}' + "`n" + '```'
+                        $out = @{ result = $resp; session_id = "s-rev"; total_cost_usd = 0.02 }
+                    } elseif ($prompt -like "*`"create flag-ok`"*") {
+                        [System.IO.File]::WriteAllText((Join-Path $cwd "flag-ok"), "fixed`n")
+                        $out = @{ result = "Created flag-ok"; session_id = "s-exec-2"; total_cost_usd = 0.01 }
+                    } else {
+                        $out = @{ result = "Tried without creating flag"; session_id = "s-exec-1"; total_cost_usd = 0.01 }
+                    }
+                } elseif ($scenario -eq "review_fail") {
+                    if ($prompt -like "*repairing a plan*") {
+                        $resp = '```json' + "`n" + '{"mode":"plan","direct_answer":"","summary":"Address review finding","files":["flag-ok"],"steps":["fix review issue"],"verify_cmd":"' + $verifyCmd + '","pitfalls":[],"replan_triggers":[]}' + "`n" + '```'
+                        $out = @{ result = $resp; session_id = "s-replan"; total_cost_usd = 0.02 }
+                    } elseif ($prompt -like "*read-only Planner*") {
+                        $resp = '```json' + "`n" + '{"mode":"plan","direct_answer":"","summary":"Initial plan","files":["flag-ok"],"steps":["create flag"],"verify_cmd":"' + $verifyCmd + '","pitfalls":[],"replan_triggers":[]}' + "`n" + '```'
+                        $out = @{ result = $resp; session_id = "s-plan"; total_cost_usd = 0.02 }
+                    } elseif ($prompt -like "*Reviewer*") {
+                        $revFlag = Join-Path $scriptDir "rev-once"
+                        if (-not (Test-Path $revFlag)) {
+                            [System.IO.File]::WriteAllText($revFlag, "1")
+                            $resp = '```json' + "`n" + '{"verdict":"FAIL","summary":"Missing header","findings":["HIGH app.txt:1 - missing header"]}' + "`n" + '```'
+                        } else {
+                            $resp = '```json' + "`n" + '{"verdict":"PASS","summary":"Header added","findings":[]}' + "`n" + '```'
+                        }
+                        $out = @{ result = $resp; session_id = "s-rev"; total_cost_usd = 0.02 }
+                    } else {
+                        [System.IO.File]::WriteAllText((Join-Path $cwd "flag-ok"), "ok`n")
+                        [System.IO.File]::WriteAllText((Join-Path $cwd "app.txt"), "fixed`n")
+                        $out = @{ result = "Applied"; session_id = "s-exec"; total_cost_usd = 0.01 }
+                    }
+                } else {
+                    $out = @{ result = "unknown scenario"; session_id = "s-0"; total_cost_usd = 0.0 }
+                }
+
+                [Console]::Out.Write((ConvertTo-Json -Compress -InputObject $out))
+                """;
+            File.WriteAllText(psPath, psScript);
+
+            var cmdPath = Path.Combine(dir, "mock-claude.cmd");
+            File.WriteAllText(cmdPath, "@echo off\r\npowershell.exe -NoProfile -ExecutionPolicy Bypass -File \"%~dp0mock-claude.ps1\" %*\r\n");
+            return cmdPath;
+        }
+
         var path = Path.Combine(dir, "mock-claude.py");
         const string script = """
             #!/usr/bin/env python3
             import json, os, sys
 
             args = sys.argv[1:]
-            prompt = args[-1]
+            prompt = sys.stdin.read()
             scenario = os.environ.get("MOCK_SCENARIO", "happy")
             counter_file = os.path.join(os.path.dirname(__file__), f"calls-{scenario}.txt")
 
@@ -73,7 +170,7 @@ public sealed class RunnerTests : IDisposable
             # Log invocation flags to verify --json-schema is NEVER passed
             log_file = os.path.join(os.path.dirname(__file__), f"args-{scenario}.log")
             with open(log_file, "a") as lf:
-                lf.write(json.dumps(args[:-1]) + "\n")
+                lf.write(json.dumps(args) + "\n")
 
             if scenario == "answer":
                 resp = '```json\n{"mode":"answer","direct_answer":"It uses a state machine.","summary":"","files":[],"steps":[],"verify_cmd":"","pitfalls":[],"replan_triggers":[]}\n```'
@@ -131,10 +228,7 @@ public sealed class RunnerTests : IDisposable
             sys.stdout.write(json.dumps(out))
             """;
         File.WriteAllText(path, script);
-        if (!OperatingSystem.IsWindows())
-        {
-            ProcessRunner.RunProcess("chmod", new[] { "+x", path }, dir);
-        }
+        ProcessRunner.RunProcess("chmod", new[] { "+x", path }, dir);
         return path;
     }
 
@@ -181,6 +275,11 @@ public sealed class RunnerTests : IDisposable
             Assert.Contains("$0.0500", res.StdOut);
 
             var argsLog = File.ReadAllText(Path.Combine(_tempDir, "args-happy.log"));
+            Assert.Contains("Edit,Write,NotebookEdit,Agent", argsLog);
+            Assert.Contains("--system-prompt", argsLog);
+            Assert.Contains("--strict-mcp-config", argsLog);
+            Assert.Contains("--disable-slash-commands", argsLog);
+            Assert.Contains("--tools", argsLog);
             Assert.DoesNotContain("--json-schema", argsLog);
         }
         finally
@@ -208,6 +307,7 @@ public sealed class RunnerTests : IDisposable
 
             var argsLog = File.ReadAllText(Path.Combine(_tempDir, "args-replan.log"));
             Assert.Contains("--resume", argsLog);
+            Assert.Contains("s-plan", argsLog);
             Assert.DoesNotContain("--json-schema", argsLog);
         }
         finally
@@ -236,6 +336,197 @@ public sealed class RunnerTests : IDisposable
         {
             Environment.SetEnvironmentVariable("MOCK_SCENARIO", null);
         }
+    }
+
+    [Fact]
+    public void Runner_ReviewAuto_SkipsTrivialVerifiedDiff_AndRunsOnTestFile()
+    {
+        var skip = RunnerCommand.ShouldRunReview(
+            "auto",
+            hasVerifyCmd: true,
+            replanCount: 0,
+            new GitDiffSummary(new List<string> { "src/OrderCalc/PricingCalculator.cs" }, 4, 4),
+            out var reason);
+        Assert.False(skip);
+        Assert.Contains("trivial", reason);
+
+        var runOnTest = RunnerCommand.ShouldRunReview(
+            "auto",
+            hasVerifyCmd: true,
+            replanCount: 0,
+            new GitDiffSummary(new List<string> { "tests/OrderCalc.Tests/PricingTests.cs" }, 1, 1),
+            out _);
+        Assert.True(runOnTest);
+
+        var runOnReplan = RunnerCommand.ShouldRunReview(
+            "auto",
+            hasVerifyCmd: true,
+            replanCount: 1,
+            new GitDiffSummary(new List<string> { "src/App.cs" }, 1, 1),
+            out _);
+        Assert.True(runOnReplan);
+    }
+
+    [Fact]
+    public async Task Runner_LocalOpenAiWorker_SolvesWithZeroClaudeCalls()
+    {
+        var port = GetFreePort();
+        var baseUrl = $"http://127.0.0.1:{port}/";
+        using var listener = new HttpListener();
+        listener.Prefixes.Add(baseUrl);
+        listener.Start();
+
+        var step = 0;
+        var serverTask = Task.Run(async () =>
+        {
+            while (listener.IsListening)
+            {
+                HttpListenerContext ctx;
+                try
+                {
+                    ctx = await listener.GetContextAsync();
+                }
+                catch
+                {
+                    break;
+                }
+                using var reader = new StreamReader(ctx.Request.InputStream, Encoding.UTF8);
+                _ = await reader.ReadToEndAsync();
+                step++;
+
+                string replyJson;
+                if (step == 1)
+                {
+                    replyJson = new JsonObject
+                    {
+                        ["usage"] = new JsonObject { ["prompt_tokens"] = 100, ["completion_tokens"] = 20 },
+                        ["choices"] = new JsonArray
+                        {
+                            new JsonObject
+                            {
+                                ["message"] = new JsonObject
+                                {
+                                    ["role"] = "assistant",
+                                    ["content"] = "",
+                                    ["tool_calls"] = new JsonArray
+                                    {
+                                        new JsonObject
+                                        {
+                                            ["id"] = "call_1",
+                                            ["type"] = "function",
+                                            ["function"] = new JsonObject
+                                            {
+                                                ["name"] = "write_file",
+                                                ["arguments"] = "{\"path\":\"flag-ok\",\"content\":\"ok\\n\"}",
+                                            },
+                                        },
+                                    },
+                                },
+                            },
+                        },
+                    }.ToJsonString();
+                }
+                else
+                {
+                    replyJson = new JsonObject
+                    {
+                        ["usage"] = new JsonObject { ["prompt_tokens"] = 120, ["completion_tokens"] = 15 },
+                        ["choices"] = new JsonArray
+                        {
+                            new JsonObject
+                            {
+                                ["message"] = new JsonObject
+                                {
+                                    ["role"] = "assistant",
+                                    ["content"] = "Wrote flag-ok.",
+                                },
+                            },
+                        },
+                    }.ToJsonString();
+                }
+
+                var bytes = Encoding.UTF8.GetBytes(replyJson);
+                ctx.Response.ContentType = "application/json";
+                ctx.Response.ContentLength64 = bytes.Length;
+                await ctx.Response.OutputStream.WriteAsync(bytes);
+                ctx.Response.Close();
+            }
+        });
+
+        try
+        {
+            var verifyCmd = OperatingSystem.IsWindows() ? "if exist flag-ok (exit 0) else (exit 1)" : "test -f flag-ok";
+            var res = ProcessRunner.RunProcess(
+                _exePath,
+                new[]
+                {
+                    "run",
+                    "--cwd", _repoDir,
+                    "--profile", "local-first",
+                    "--local-url", $"{baseUrl}v1",
+                    "--local-model", "qwen4-35b",
+                    "--verify-cmd", verifyCmd,
+                    "--claude-bin", Path.Combine(_tempDir, "nonexistent-claude"),
+                    "Create flag-ok",
+                },
+                _repoDir,
+                timeoutSec: 30);
+
+            Assert.Equal(0, res.ExitCode);
+            Assert.Contains("Status:         DONE", res.StdOut);
+            Assert.Contains("Review verdict: SKIPPED", res.StdOut);
+            Assert.Contains("Est. cost USD:  $0.0000", res.StdOut);
+            Assert.Contains("Exec(local)=$0.0000", res.StdOut);
+            Assert.True(File.Exists(Path.Combine(_repoDir, "flag-ok")));
+            Assert.True(step >= 2);
+        }
+        finally
+        {
+            listener.Stop();
+            await serverTask;
+        }
+    }
+
+    [Fact]
+    public void Runner_LocalOffline_EscalatesToClaudeWorker()
+    {
+        var deadPort = GetFreePort();
+        Environment.SetEnvironmentVariable("MOCK_SCENARIO", "happy");
+        try
+        {
+            var verifyCmd = OperatingSystem.IsWindows() ? "if exist flag-ok (exit 0) else (exit 1)" : "test -f flag-ok";
+            var res = ProcessRunner.RunProcess(
+                _exePath,
+                new[]
+                {
+                    "run",
+                    "--cwd", _repoDir,
+                    "--profile", "local-first",
+                    "--local-url", $"http://127.0.0.1:{deadPort}/v1",
+                    "--local-model", "qwen4-35b",
+                    "--verify-cmd", verifyCmd,
+                    "--claude-bin", _mockClaudePath,
+                    "Update app.txt as Executor",
+                },
+                _repoDir,
+                timeoutSec: 30);
+
+            Assert.Equal(0, res.ExitCode);
+            Assert.Contains("Status:         DONE", res.StdOut);
+            Assert.Contains("Exec(haiku)", res.StdOut);
+            Assert.True(File.Exists(Path.Combine(_repoDir, "flag-ok")));
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("MOCK_SCENARIO", null);
+        }
+    }
+
+    private static int GetFreePort()
+    {
+        using var tcp = new TcpListener(IPAddress.Loopback, 0);
+        tcp.Start();
+        return ((IPEndPoint)tcp.LocalEndpoint).Port;
     }
 }
 

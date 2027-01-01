@@ -44,6 +44,7 @@ public static class CtlCommand
             "off" => CmdOff(rest),
             "status" => CmdStatus(rest),
             "doctor" => CmdDoctor(rest),
+            "profiles" => CmdProfiles(),
             "-h" or "--help" or "help" => HelpReturnZero(),
             _ => UnknownSubcommand(sub),
         };
@@ -74,6 +75,7 @@ public static class CtlCommand
               off      [--session ID]
               status   [--session ID] [--json]
               doctor   [--claude-dir PATH]
+              profiles
             """);
     }
 
@@ -338,6 +340,28 @@ public static class CtlCommand
         return 0;
     }
 
+    private static int CmdProfiles()
+    {
+        var cfg = StateStore.LoadConfig();
+        var profiles = RunnerCommand.GetEffectiveProfiles(cfg);
+        Console.WriteLine("Escalation profiles (use with `claude-orch run --profile <name>`):");
+        Console.WriteLine();
+        foreach (var (name, p) in profiles.OrderBy(kv => kv.Key, StringComparer.OrdinalIgnoreCase))
+        {
+            var isCustom = cfg.Profiles.ContainsKey(name);
+            var ladder = p.Workers.Count > 0
+                ? string.Join(" -> ", p.Workers.Select(w => $"{w.Name}({w.Provider}:{w.Model})"))
+                : "(default executor)";
+            Console.WriteLine($"  {name}{(isCustom ? " [custom]" : string.Empty)}");
+            if (!string.IsNullOrWhiteSpace(p.Description))
+            {
+                Console.WriteLine($"    {p.Description}");
+            }
+            Console.WriteLine($"    strategy={p.Strategy}, review={p.ReviewMode}, workers={ladder} -> replan({p.PlannerModel ?? cfg.PlannerModel})");
+        }
+        return 0;
+    }
+
     private static int CmdDoctor(string[] args)
     {
         string? claudeDirArg = null;
@@ -494,9 +518,32 @@ public static class CtlCommand
         });
 
         var exePath = StateStore.GetExecutablePath();
-        var smokeRes = File.Exists(exePath)
-            ? ProcessRunner.RunProcess(exePath, new[] { "hook" }, Environment.CurrentDirectory, smokePayload, 10)
-            : null;
+        var smokeRoot = Path.Combine(Path.GetTempPath(), $"claude-orch-doctor-{Guid.NewGuid():N}");
+        var smokeEnv = new Dictionary<string, string?>
+        {
+            ["CLAUDE_ORCH_STATE_DIR"] = Path.Combine(smokeRoot, "state"),
+        };
+        ProcessResult? smokeRes = null;
+        try
+        {
+            smokeRes = File.Exists(exePath)
+                ? ProcessRunner.RunProcess(exePath, new[] { "hook" }, Environment.CurrentDirectory, smokePayload, 10, smokeEnv)
+                : null;
+        }
+        finally
+        {
+            try
+            {
+                if (Directory.Exists(smokeRoot))
+                {
+                    Directory.Delete(smokeRoot, recursive: true);
+                }
+            }
+            catch
+            {
+                // Ignore temp cleanup errors.
+            }
+        }
 
         if (smokeRes is not null)
         {

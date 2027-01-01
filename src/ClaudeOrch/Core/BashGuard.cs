@@ -562,7 +562,7 @@ public static class BashGuard
         while (idx < tokens.Count)
         {
             var tok = tokens[idx];
-            if (tok == "env" || EnvAssignRegex.IsMatch(tok))
+            if (tok == "env" || EnvAssignRegex.IsMatch(tok) || (tok == "&" && idx + 1 < tokens.Count))
             {
                 idx++;
                 continue;

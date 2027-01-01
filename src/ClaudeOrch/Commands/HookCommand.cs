@@ -25,6 +25,8 @@ public static class HookCommand
     private static readonly Regex OrchOnRegex = new(@"^\s*/orch(?:\s+(.*))?$", RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.Singleline);
     private static readonly Regex StickyFlagRegex = new(@"(?:^|\s)--sticky(?:\s|$)", RegexOptions.Compiled | RegexOptions.IgnoreCase);
     private static readonly Regex ExitCodeRegex = new(@"\bexit\s+(?:code|status)\s*[:=]?\s*([1-9][0-9]*)\b", RegexOptions.Compiled | RegexOptions.IgnoreCase);
+    private static readonly Regex PastedContentRegex = new(@"^\s*<pasted_content[^>]*>\s*(.*?)\s*</pasted_content[^>]*>\s*(?:\*\s*)?$", RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.Singleline);
+    private static readonly Regex OuterCodeFenceRegex = new(@"^\s*```[^\r\n]*\r?\n(.*?)\r?\n```\s*(?:\*\s*)?$", RegexOptions.Compiled | RegexOptions.Singleline);
 
     public static int Execute()
     {
@@ -103,7 +105,13 @@ public static class HookCommand
 
     private static JsonObject? HandleUserPromptSubmit(string sessionId, JsonObject payload, OrchestratorConfig cfg)
     {
-        var prompt = HookPayloads.GetString(payload, "prompt");
+        var rawPrompt = HookPayloads.GetString(payload, "prompt");
+        if (IsSyntheticInternalPrompt(rawPrompt))
+        {
+            return null;
+        }
+
+        var prompt = UnwrapPastedPrompt(rawPrompt);
         var state = StateStore.LoadSession(sessionId);
 
         if (OrchOffRegex.IsMatch(prompt))
@@ -163,6 +171,34 @@ public static class HookCommand
         return null;
     }
 
+    private static bool IsSyntheticInternalPrompt(string prompt)
+    {
+        if (string.IsNullOrWhiteSpace(prompt))
+        {
+            return false;
+        }
+        return prompt.Contains("<agent-message", StringComparison.OrdinalIgnoreCase) ||
+               prompt.Contains("[Subagent hand-back]", StringComparison.OrdinalIgnoreCase) ||
+               prompt.Contains("<task-notification>", StringComparison.OrdinalIgnoreCase) ||
+               prompt.TrimStart().StartsWith("Another Claude session sent a message:", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static string UnwrapPastedPrompt(string prompt)
+    {
+        var current = prompt;
+        var pasted = PastedContentRegex.Match(current);
+        if (pasted.Success)
+        {
+            current = pasted.Groups[1].Value;
+        }
+        var fenced = OuterCodeFenceRegex.Match(current);
+        if (fenced.Success)
+        {
+            current = fenced.Groups[1].Value;
+        }
+        return current;
+    }
+
     private static JsonObject? HandleSubagentStart(string sessionId, JsonObject payload)
     {
         var agentType = HookPayloads.GetString(payload, "agent_type");
@@ -220,6 +256,9 @@ public static class HookCommand
         return null;
     }
 
+    private static bool IsShellTool(string toolName)
+        => toolName is "Bash" or "PowerShell";
+
     private static JsonObject? HandlePreToolUse(string sessionId, JsonObject payload, OrchestratorConfig cfg)
     {
         var agentType = HookPayloads.GetString(payload, "agent_type");
@@ -239,7 +278,7 @@ public static class HookCommand
                     $"{agentType} is strictly read-only. Do not modify files; return your plan or review instead.");
             }
 
-            if (toolName == "Bash")
+            if (IsShellTool(toolName))
             {
                 var cmd = HookPayloads.GetNestedString(payload, "tool_input", "command");
                 var (allowed, reason) = BashGuard.CheckReadOnlyBash(cmd);
@@ -251,7 +290,7 @@ public static class HookCommand
                         ["tool"] = toolName,
                         ["reason"] = reason,
                     });
-                    return HookPayloads.PreToolUseDeny($"{agentType} read-only Bash guard: {reason}");
+                    return HookPayloads.PreToolUseDeny($"{agentType} read-only {toolName} guard: {reason}");
                 }
             }
 
@@ -280,7 +319,7 @@ public static class HookCommand
                     return HookPayloads.PreToolUseDeny(cbMsg);
                 }
 
-                if (toolName == "Bash")
+                if (IsShellTool(toolName))
                 {
                     var cmd = HookPayloads.GetNestedString(payload, "tool_input", "command");
                     var (allowed, reason) = BashGuard.CheckCircuitBreakerBash(cmd);
@@ -344,7 +383,7 @@ public static class HookCommand
             return null;
         }
 
-        if (toolName == "Bash")
+        if (IsShellTool(toolName))
         {
             var cmd = HookPayloads.GetNestedString(payload, "tool_input", "command");
             if (!BashGuard.IsVerificationCommand(cmd, state.VerifyCmd))
@@ -381,7 +420,7 @@ public static class HookCommand
     {
         var agentType = HookPayloads.GetString(payload, "agent_type");
         var toolName = HookPayloads.GetString(payload, "tool_name");
-        if (agentType != "orch-executor" || toolName != "Bash")
+        if (agentType != "orch-executor" || !IsShellTool(toolName))
         {
             return null;
         }
