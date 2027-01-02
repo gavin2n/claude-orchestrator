@@ -117,7 +117,7 @@ public sealed class BashGuardTests
     [InlineData("go test ./...", "", true)]
     [InlineData("cargo clippy", "", true)]
     [InlineData("git status && pytest -q", "", true)]
-    [InlineData("& \"C:\\Users\\Admin\\.dotnet\\dotnet.exe\" test", "", true)]
+    [InlineData("& \"C:\\Users\\dev\\.dotnet\\dotnet.exe\" test", "", true)]
     [InlineData("scripts/verify.sh", "scripts/verify.sh", true)]
     [InlineData("grep -rn missing src/", "", false)]
     [InlineData("rg pattern src/", "", false)]
