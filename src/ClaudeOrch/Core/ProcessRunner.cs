@@ -26,43 +26,7 @@ public static class ProcessRunner
         int timeoutSec = 300,
         IReadOnlyDictionary<string, string?>? envOverrides = null)
     {
-        var psi = new ProcessStartInfo
-        {
-            FileName = executable,
-            WorkingDirectory = cwd,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            RedirectStandardInput = stdin is not null,
-            StandardOutputEncoding = Encoding.UTF8,
-            StandardErrorEncoding = Encoding.UTF8,
-            UseShellExecute = false,
-            CreateNoWindow = true,
-        };
-
-        if (stdin is not null)
-        {
-            psi.StandardInputEncoding = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
-        }
-
-        if (envOverrides is not null)
-        {
-            foreach (var (key, val) in envOverrides)
-            {
-                if (val is null)
-                {
-                    psi.Environment.Remove(key);
-                }
-                else
-                {
-                    psi.Environment[key] = val;
-                }
-            }
-        }
-
-        foreach (var arg in args)
-        {
-            psi.ArgumentList.Add(arg);
-        }
+        var psi = CreateStartInfo(executable, args, cwd, redirectStdin: stdin is not null, envOverrides);
 
         using var process = new Process { StartInfo = psi };
         process.Start();
@@ -93,6 +57,169 @@ public static class ProcessRunner
         var stdout = stdoutTask.GetAwaiter().GetResult();
         var stderr = stderrTask.GetAwaiter().GetResult();
         return new ProcessResult(process.ExitCode, stdout, stderr, TimedOut: false);
+    }
+
+    public static ProcessResult RunProcessStreaming(
+        string executable,
+        IReadOnlyList<string> args,
+        string cwd,
+        string? stdin = null,
+        int timeoutSec = 300,
+        Action<string>? onStdOutLine = null,
+        IReadOnlyDictionary<string, string?>? envOverrides = null)
+    {
+        const int drainTimeoutMs = 5000;
+        var psi = CreateStartInfo(executable, args, cwd, redirectStdin: stdin is not null, envOverrides);
+
+        using var process = new Process { StartInfo = psi };
+        process.Start();
+
+        var gate = new object();
+        var stopped = false;
+        var stdout = new StringBuilder();
+        var stdoutReader = process.StandardOutput;
+        var stderrReader = process.StandardError;
+
+        var stdoutTask = Task.Run(async () =>
+        {
+            while (await stdoutReader.ReadLineAsync() is { } line)
+            {
+                lock (gate)
+                {
+                    if (stopped)
+                    {
+                        return;
+                    }
+                    stdout.Append(line).Append('\n');
+                    try
+                    {
+                        onStdOutLine?.Invoke(line);
+                    }
+                    catch
+                    {
+                        // A failing callback must not stop the pipe from draining.
+                    }
+                }
+            }
+        });
+        var stderrTask = Task.Run(() => stderrReader.ReadToEndAsync());
+
+        if (stdin is not null)
+        {
+            var writer = process.StandardInput;
+            // Written off-thread so a child that stops reading cannot bypass the timeout.
+            _ = Task.Run(() =>
+            {
+                try
+                {
+                    writer.Write(stdin);
+                    writer.Close();
+                }
+                catch (Exception ex) when (ex is IOException or ObjectDisposedException)
+                {
+                    // The child exited without consuming stdin.
+                }
+            });
+        }
+
+        var exited = process.WaitForExit(Math.Max(1, timeoutSec) * 1000);
+        if (!exited)
+        {
+            try
+            {
+                process.Kill(entireProcessTree: true);
+            }
+            catch
+            {
+                // Ignore kill errors if process exited concurrently.
+            }
+        }
+
+        try
+        {
+            Task.WaitAll(new Task[] { stdoutTask, stderrTask }, drainTimeoutMs);
+        }
+        catch (AggregateException)
+        {
+            // Keep whatever was read before the pipe failed.
+        }
+
+        string captured;
+        lock (gate)
+        {
+            stopped = true;
+            captured = stdout.ToString();
+        }
+        var stderr = stderrTask.IsCompletedSuccessfully ? stderrTask.Result : string.Empty;
+
+        return exited
+            ? new ProcessResult(process.ExitCode, captured, stderr, TimedOut: false)
+            : new ProcessResult(-1, captured, stderr, TimedOut: true);
+    }
+
+    private static ProcessStartInfo CreateStartInfo(
+        string executable,
+        IReadOnlyList<string> args,
+        string cwd,
+        bool redirectStdin,
+        IReadOnlyDictionary<string, string?>? envOverrides)
+    {
+        var psi = new ProcessStartInfo
+        {
+            FileName = executable,
+            WorkingDirectory = cwd,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            RedirectStandardInput = redirectStdin,
+            StandardOutputEncoding = Encoding.UTF8,
+            StandardErrorEncoding = Encoding.UTF8,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+        };
+
+        if (redirectStdin)
+        {
+            psi.StandardInputEncoding = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
+        }
+
+        if (envOverrides is not null)
+        {
+            foreach (var (key, val) in envOverrides)
+            {
+                if (val is null)
+                {
+                    psi.Environment.Remove(key);
+                }
+                else
+                {
+                    psi.Environment[key] = val;
+                }
+            }
+        }
+
+        foreach (var arg in args)
+        {
+            psi.ArgumentList.Add(arg);
+        }
+
+        return psi;
+    }
+
+    public static string GetGitBranch(string cwd)
+    {
+        try
+        {
+            var res = RunProcess("git", new[] { "branch", "--show-current" }, cwd, stdin: null, timeoutSec: 15);
+            if (res.ExitCode == 0)
+            {
+                return res.StdOut.Trim();
+            }
+        }
+        catch
+        {
+            // Ignore when git is unavailable or cwd is not a repo.
+        }
+        return string.Empty;
     }
 
     public static string GetGitDiffStat(string cwd)

@@ -15,7 +15,9 @@ public sealed record WorkerExecResult(
     string SessionId,
     double CostUsd,
     string Error,
-    int Turns);
+    int Turns,
+    double DurationSec = 0,
+    string Model = "");
 
 public sealed class OpenAiWorkerSession
 {

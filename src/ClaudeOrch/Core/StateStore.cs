@@ -72,6 +72,95 @@ public static class StateStore
         return Path.Combine(parent, "logs", "events.jsonl");
     }
 
+    public static string GetRunsLogPath()
+    {
+        var stateDir = Path.TrimEndingDirectorySeparator(GetStateDir());
+        var parent = Directory.GetParent(stateDir)?.FullName ?? stateDir;
+        return Path.Combine(parent, "logs", "runs.jsonl");
+    }
+
+    public static void AppendRunRecord(RunRecord record)
+    {
+        try
+        {
+            var logPath = GetRunsLogPath();
+            var dir = Path.GetDirectoryName(logPath);
+            if (!string.IsNullOrEmpty(dir))
+            {
+                Directory.CreateDirectory(dir);
+            }
+
+            var line = JsonSerializer.Serialize(record, CompactJsonOptions) + Environment.NewLine;
+            File.AppendAllText(logPath, line);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // Telemetry must never fail a run.
+        }
+    }
+
+    public static List<RunRecord> LoadRunRecords()
+    {
+        var records = new List<RunRecord>();
+        try
+        {
+            var logPath = GetRunsLogPath();
+            if (!File.Exists(logPath))
+            {
+                return records;
+            }
+
+            using var stream = new FileStream(logPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            using var reader = new StreamReader(stream);
+            while (reader.ReadLine() is { } line)
+            {
+                if (string.IsNullOrWhiteSpace(line))
+                {
+                    continue;
+                }
+
+                RunRecord? record;
+                try
+                {
+                    record = JsonSerializer.Deserialize<RunRecord>(line, JsonOptions);
+                }
+                catch (JsonException)
+                {
+                    continue;
+                }
+
+                if (record is null || string.IsNullOrEmpty(record.Timestamp) || string.IsNullOrEmpty(record.Status))
+                {
+                    continue;
+                }
+
+                record.Cwd ??= string.Empty;
+                record.Task ??= string.Empty;
+                record.Profile ??= string.Empty;
+                record.Strategy ??= string.Empty;
+                record.ReviewMode ??= string.Empty;
+                record.ReviewVerdict ??= string.Empty;
+                record.WorktreeBranch ??= string.Empty;
+                record.ReviewFindings ??= new List<string>();
+                record.ReviewFindings.RemoveAll(f => f is null);
+                record.Phases ??= new List<PhaseRecord>();
+                record.Phases.RemoveAll(p => p is null);
+                foreach (var phase in record.Phases)
+                {
+                    phase.Label ??= string.Empty;
+                    phase.Model ??= string.Empty;
+                    phase.Effort ??= string.Empty;
+                }
+                records.Add(record);
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // Return whatever was readable.
+        }
+        return records;
+    }
+
     public static string ExpandHome(string path)
     {
         if (path == "~")

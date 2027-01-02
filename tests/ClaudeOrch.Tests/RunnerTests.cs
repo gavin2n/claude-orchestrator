@@ -275,6 +275,8 @@ public sealed class RunnerTests : IDisposable
             Assert.Contains("$0.0500", res.StdOut);
 
             var argsLog = File.ReadAllText(Path.Combine(_tempDir, "args-happy.log"));
+            Assert.Contains("stream-json", argsLog);
+            Assert.Contains("--verbose", argsLog);
             Assert.Contains("Edit,Write,NotebookEdit,Agent", argsLog);
             Assert.Contains("--system-prompt", argsLog);
             Assert.Contains("--strict-mcp-config", argsLog);
@@ -339,6 +341,14 @@ public sealed class RunnerTests : IDisposable
             Assert.Contains("Status:         DONE", res.StdOut);
             Assert.Contains("Replans:        1/3", res.StdOut);
             Assert.Contains("Review verdict: PASS", res.StdOut);
+
+            var findingIdx = res.StdOut.IndexOf("missing header", StringComparison.Ordinal);
+            var replanIdx = res.StdOut.IndexOf("Circuit breaker -> Phase 2b: REPLAN", StringComparison.Ordinal);
+            Assert.True(findingIdx >= 0 && replanIdx > findingIdx, res.StdOut);
+
+            var record = Assert.Single(StateStore.LoadRunRecords());
+            Assert.Equal("PASS", record.ReviewVerdict);
+            Assert.Contains(record.ReviewFindings, f => f.Contains("missing header"));
         }
         finally
         {
@@ -572,6 +582,230 @@ public sealed class RunnerTests : IDisposable
         Assert.True(profiles.TryGetValue("balanced", out var balanced));
         Assert.Equal("medium", balanced!.ReviewEffort);
     }
+
+    private const string InitEvent =
+        """{"type":"system","subtype":"init","session_id":"s-init","model":"claude-mock-model"}""";
+
+    private const string ReadToolEvent =
+        """{"type":"assistant","message":{"content":[{"type":"text","text":"hi"},{"type":"tool_use","name":"Read","input":{"file_path":"app.txt"}}]}}""";
+
+    [Fact]
+    public void ParseStreamOutput_CapturesInitHeartbeatAndResult()
+    {
+        const string result =
+            """{"type":"result","subtype":"success","is_error":false,"result":"All good","session_id":"s-final","total_cost_usd":0.125,"num_turns":4,"duration_ms":2500}""";
+        var progress = new StringWriter();
+
+        var parsed = RunnerCommand.ParseStreamOutput(
+            string.Join("\n", InitEvent, "not json", "[1]", ReadToolEvent, result) + "\n", "Plan", progress);
+
+        Assert.True(parsed.Ok);
+        Assert.True(parsed.HasResult);
+        Assert.Equal("All good", parsed.Text);
+        Assert.Equal("s-final", parsed.SessionId);
+        Assert.Equal("claude-mock-model", parsed.Model);
+        Assert.Equal(0.125, parsed.CostUsd, 4);
+        Assert.Equal(4, parsed.Turns);
+        Assert.Equal(2500L, parsed.DurationMs);
+        Assert.Contains("[ORCH] [Plan ", progress.ToString());
+        Assert.Contains("s] Read app.txt", progress.ToString());
+    }
+
+    [Fact]
+    public void ParseStreamOutput_ErrorMaxTurns_PreservesCostAndSession()
+    {
+        const string result =
+            """{"type":"result","subtype":"error_max_turns","is_error":true,"terminal_reason":"max_turns","session_id":"s-max","total_cost_usd":0.0516}""";
+        var stdout = string.Join("\n", InitEvent, ReadToolEvent, result) + "\n";
+
+        var parsed = RunnerCommand.ParseStreamOutput(stdout);
+        Assert.False(parsed.Ok);
+        Assert.Equal("error_max_turns (max_turns)", parsed.Error);
+        Assert.Equal("s-max", parsed.SessionId);
+        Assert.Equal(0.0516, parsed.CostUsd, 4);
+        Assert.Equal(1, parsed.Turns);
+
+        var (err, sid, cost) = RunnerCommand.ParseNonZeroClaudeError(new ProcessResult(1, stdout, string.Empty, false));
+        Assert.Equal("error_max_turns (max_turns)", err);
+        Assert.Equal("s-max", sid);
+        Assert.Equal(0.0516, cost, 4);
+    }
+
+    [Theory]
+    [InlineData("""{"result":"legacy","session_id":"s-old","total_cost_usd":0.5}""", true)]
+    [InlineData("{\n  \"result\": \"legacy\",\n  \"session_id\": \"s-old\",\n  \"total_cost_usd\": 0.5\n}", true)]
+    [InlineData("""{"result":"legacy","session_id":"s-old","total_cost_usd":0.5,"is_error":true}""", false)]
+    public void ParseStreamOutput_SingleJsonFallback(string stdout, bool ok)
+    {
+        var parsed = RunnerCommand.ParseStreamOutput(stdout);
+        Assert.Equal(ok, parsed.Ok);
+        Assert.Equal("legacy", parsed.Text);
+        Assert.Equal("s-old", parsed.SessionId);
+        Assert.Equal(0.5, parsed.CostUsd, 4);
+    }
+
+    [Fact]
+    public void ParseStreamOutput_TruncatedStreamFails()
+    {
+        var stdout = string.Join("\n", InitEvent, ReadToolEvent, "{\"type\":\"result\",\"resu");
+
+        var parsed = RunnerCommand.ParseStreamOutput(stdout);
+        Assert.False(parsed.Ok);
+        Assert.False(parsed.HasResult);
+        Assert.Equal("stream ended without a result event", parsed.Error);
+        Assert.Equal("s-init", parsed.SessionId);
+        Assert.Equal("claude-mock-model", parsed.Model);
+
+        var (err, sid, _) = RunnerCommand.ParseNonZeroClaudeError(new ProcessResult(1, stdout, string.Empty, false));
+        Assert.Equal("stream ended without a result event", err);
+        Assert.Equal("s-init", sid);
+    }
+
+    [Fact]
+    public void RunProcessStreaming_Timeout_DeliversEarlyLinesAndKillsTree()
+    {
+        var (shell, args) = OperatingSystem.IsWindows()
+            ? ("cmd.exe", new[] { "/c", "echo first& ping -n 30 127.0.0.1 >nul" })
+            : ("/bin/sh", new[] { "-c", "echo first; sleep 30" });
+        var lines = new List<string>();
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+
+        var res = ProcessRunner.RunProcessStreaming(shell, args, _repoDir, timeoutSec: 2, onStdOutLine: lines.Add);
+
+        Assert.True(res.TimedOut);
+        Assert.Equal(-1, res.ExitCode);
+        Assert.Contains("first", lines);
+        Assert.Contains("first", res.StdOut);
+        Assert.True(clock.Elapsed.TotalSeconds < 20, $"took {clock.Elapsed.TotalSeconds}s");
+    }
+
+    [Fact]
+    public void RunProcessStreaming_NormalExit_ReturnsLinesStderrAndExitCode()
+    {
+        var (shell, args) = OperatingSystem.IsWindows()
+            ? ("cmd.exe", new[] { "/c", "echo one& echo two& echo oops 1>&2& exit 3" })
+            : ("/bin/sh", new[] { "-c", "echo one; echo two; echo oops >&2; exit 3" });
+        var lines = new List<string>();
+
+        var res = ProcessRunner.RunProcessStreaming(shell, args, _repoDir, timeoutSec: 30, onStdOutLine: lines.Add);
+
+        Assert.False(res.TimedOut);
+        Assert.Equal(3, res.ExitCode);
+        Assert.Equal(new[] { "one", "two" }, lines.Select(l => l.Trim()).ToArray());
+        Assert.Contains("two", res.StdOut);
+        Assert.Contains("oops", res.StdErr);
+    }
+
+    [Fact]
+    public void Runner_StreamJsonCli_EmitsHeartbeatAndRecordsPhaseMetadata()
+    {
+        var dir = Path.Combine(_tempDir, "stream-mock");
+        Directory.CreateDirectory(dir);
+
+        var plan = "```json\n{\"mode\":\"answer\",\"direct_answer\":\"It streams.\"}\n```";
+        var result = new JsonObject
+        {
+            ["type"] = "result",
+            ["subtype"] = "success",
+            ["is_error"] = false,
+            ["result"] = plan,
+            ["session_id"] = "s-stream",
+            ["total_cost_usd"] = 0.04,
+            ["num_turns"] = 3,
+            ["duration_ms"] = 1500,
+        }.ToJsonString();
+        File.WriteAllText(Path.Combine(dir, "stream.jsonl"), string.Join("\n", InitEvent, ReadToolEvent, result) + "\n");
+
+        string mock;
+        if (OperatingSystem.IsWindows())
+        {
+            mock = Path.Combine(dir, "mock-stream.cmd");
+            File.WriteAllText(mock, "@echo off\r\nfindstr \"^\" >nul\r\ntype \"%~dp0stream.jsonl\"\r\n");
+        }
+        else
+        {
+            mock = Path.Combine(dir, "mock-stream.sh");
+            File.WriteAllText(mock, "#!/bin/sh\ncat >/dev/null\ncat \"$(dirname \"$0\")/stream.jsonl\"\n");
+            ProcessRunner.RunProcess("chmod", new[] { "+x", mock }, dir);
+        }
+
+        var res = ProcessRunner.RunProcess(
+            _exePath,
+            new[] { "run", "--cwd", _repoDir, "--claude-bin", mock, "--no-effort", "How does this work?" },
+            _repoDir,
+            timeoutSec: 30);
+
+        Assert.Equal(0, res.ExitCode);
+        Assert.Contains("It streams.", res.StdOut);
+        Assert.Contains("[ORCH] [Plan ", res.StdErr);
+        Assert.Contains("Read app.txt", res.StdErr);
+
+        var record = Assert.Single(StateStore.LoadRunRecords());
+        Assert.Equal("ANSWERED", record.Status);
+        var phase = Assert.Single(record.Phases);
+        Assert.Equal("claude-mock-model", phase.Model);
+        Assert.Equal(3, phase.Turns);
+        Assert.Equal(1.5, phase.DurationSec, 3);
+    }
+
+    [Fact]
+    public void Runner_Telemetry_WritesRunsLogAndCtlReportSummarizes()
+    {
+        Environment.SetEnvironmentVariable("MOCK_SCENARIO", "happy");
+        try
+        {
+            Assert.Empty(StateStore.LoadRunRecords());
+
+            var dry = RunCli("run", "--cwd", _repoDir, "--claude-bin", _mockClaudePath, "--dry-run", "Update app.txt");
+            Assert.Equal(0, dry.ExitCode);
+            Assert.Empty(StateStore.LoadRunRecords());
+
+            var run = RunCli("run", "--cwd", _repoDir, "--claude-bin", _mockClaudePath, "Update app.txt");
+            Assert.Equal(0, run.ExitCode);
+
+            var record = Assert.Single(StateStore.LoadRunRecords());
+            Assert.Equal("DONE", record.Status);
+            Assert.Equal(0.05, record.TotalCostUsd, 4);
+            Assert.Equal("main", record.WorktreeBranch);
+            Assert.Equal(new[] { "Plan", "Exec(sonnet)", "Review" }, record.Phases.Select(p => p.Label).ToArray());
+
+            File.AppendAllText(StateStore.GetRunsLogPath(), "{broken\n\n");
+
+            var failed = RunCli(
+                "run", "--cwd", _repoDir, "--claude-bin", Path.Combine(_tempDir, "nonexistent-claude"), "Broken planner");
+            Assert.Equal(1, failed.ExitCode);
+            var records = StateStore.LoadRunRecords();
+            Assert.Equal(2, records.Count);
+            Assert.Equal("PLAN_ERROR", records[1].Status);
+
+            var text = RunCli("ctl", "report");
+            Assert.Equal(0, text.ExitCode);
+            Assert.Contains("default", text.StdOut);
+            Assert.Contains("50.0", text.StdOut);
+            Assert.Contains("Recent runs (last 2):", text.StdOut);
+
+            var json = RunCli("ctl", "report", "--json", "--last", "1", "--profile", "DEFAULT");
+            Assert.Equal(0, json.ExitCode);
+            var report = JsonNode.Parse(json.StdOut)!;
+            Assert.Equal(2, report["total_runs"]!.GetValue<int>());
+            var group = Assert.Single(report["profiles"]!.AsArray())!;
+            Assert.Equal(1, group["passed"]!.GetValue<int>());
+            Assert.Equal(0.05, group["total_cost_usd"]!.GetValue<double>(), 4);
+            var recent = Assert.Single(report["recent"]!.AsArray())!;
+            Assert.Equal("PLAN_ERROR", recent["status"]!.GetValue<string>());
+
+            var none = RunCli("ctl", "report", "--profile", "nope");
+            Assert.Equal(0, none.ExitCode);
+            Assert.Contains("No runs recorded.", none.StdOut);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("MOCK_SCENARIO", null);
+        }
+    }
+
+    private ProcessResult RunCli(params string[] args)
+        => ProcessRunner.RunProcess(_exePath, args, _repoDir, timeoutSec: 30);
 
     private static int GetFreePort()
     {

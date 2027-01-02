@@ -45,6 +45,7 @@ public static class CtlCommand
             "status" => CmdStatus(rest),
             "doctor" => CmdDoctor(rest),
             "profiles" => CmdProfiles(),
+            "report" => CmdReport(rest),
             "-h" or "--help" or "help" => HelpReturnZero(),
             _ => UnknownSubcommand(sub),
         };
@@ -76,7 +77,98 @@ public static class CtlCommand
               status   [--session ID] [--json]
               doctor   [--claude-dir PATH]
               profiles
+              report   [--json] [--last N] [--profile NAME]
             """);
+    }
+
+    private static int CmdReport(string[] args)
+    {
+        var asJson = false;
+        var last = 10;
+        string? profile = null;
+        for (var i = 0; i < args.Length; i++)
+        {
+            if (args[i] == "--json")
+            {
+                asJson = true;
+            }
+            else if (args[i] == "--last" && i + 1 < args.Length)
+            {
+                if (!int.TryParse(args[++i], out last) || last < 1)
+                {
+                    Console.Error.WriteLine("--last must be an integer >= 1.");
+                    return 1;
+                }
+            }
+            else if (args[i] == "--profile" && i + 1 < args.Length)
+            {
+                profile = args[++i];
+            }
+            else
+            {
+                Console.Error.WriteLine($"Unknown option or missing value for report: {args[i]}");
+                return 1;
+            }
+        }
+
+        var records = StateStore.LoadRunRecords()
+            .Where(r => profile is null || string.Equals(r.Profile, profile, StringComparison.OrdinalIgnoreCase))
+            .ToList();
+        var groups = records
+            .GroupBy(r => r.Profile, StringComparer.OrdinalIgnoreCase)
+            .OrderBy(g => g.Key, StringComparer.OrdinalIgnoreCase)
+            .Select(g =>
+            {
+                var passed = g.Count(r => r.Status is "DONE" or "ANSWERED");
+                return new
+                {
+                    profile = g.Key,
+                    runs = g.Count(),
+                    passed,
+                    pass_rate_pct = Math.Round(100.0 * passed / g.Count(), 1),
+                    avg_cost_usd = g.Average(r => r.TotalCostUsd),
+                    total_cost_usd = g.Sum(r => r.TotalCostUsd),
+                    avg_duration_sec = g.Average(r => r.DurationSec),
+                    total_replans = g.Sum(r => r.Replans),
+                };
+            })
+            .ToList();
+        var recent = Enumerable.Reverse(records).Take(last).ToList();
+
+        if (asJson)
+        {
+            var report = new { total_runs = records.Count, profiles = groups, recent };
+            Console.WriteLine(JsonSerializer.Serialize(report, StateStore.JsonOptions));
+            return 0;
+        }
+
+        if (records.Count == 0)
+        {
+            Console.WriteLine("No runs recorded.");
+            return 0;
+        }
+
+        Console.WriteLine($"{"Profile",-22} {"Runs",5} {"Passed",6} {"Pass%",7} {"Avg USD",10} {"Total USD",10} {"Avg sec",9} {"Replans",7}");
+        foreach (var g in groups)
+        {
+            Console.WriteLine(FormattableString.Invariant(
+                $"{g.profile,-22} {g.runs,5} {g.passed,6} {g.pass_rate_pct,7:F1} {g.avg_cost_usd,10:F4} {g.total_cost_usd,10:F4} {g.avg_duration_sec,9:F1} {g.total_replans,7}"));
+        }
+
+        Console.WriteLine();
+        Console.WriteLine($"Recent runs (last {recent.Count}):");
+        foreach (var r in recent)
+        {
+            var when = r.Timestamp.Length >= 19 ? r.Timestamp[..19].Replace('T', ' ') + "Z" : r.Timestamp;
+            var task = Regex.Replace(r.Task, @"\s+", " ").Trim();
+            if (task.Length > 60)
+            {
+                task = task[..57] + "...";
+            }
+            Console.WriteLine(FormattableString.Invariant(
+                $"  {when}  {r.Profile}  {r.Status}  verdict={r.ReviewVerdict}  ${r.TotalCostUsd:F4}  {r.DurationSec:F1}s  replans={r.Replans}  {task}"));
+        }
+        return 0;
     }
 
     private static string ResolveSessionId(string? explicitId)

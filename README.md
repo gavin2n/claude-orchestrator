@@ -44,7 +44,7 @@ Works natively on **Windows, macOS, and Linux** — no Python, no `jq`, no `/adv
 Two complementary modes ship in the single `claude-orch` binary:
 
 1. **Native Claude Code pack** (`claude-orch install`): embeds `orch-planner`, `orch-executor`, and `orch-reviewer` subagents, `/orch` and `/orch-off` skills, and `settings.json` lifecycle hooks (`UserPromptSubmit`, `SubagentStart`, `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `SubagentStop`, `SessionEnd`). All session state lives under `~/.claude/orchestrator/state` (never inside your git repo).
-2. **External headless runner** (`claude-orch run "<task>"`): wraps `claude -p --output-format json` with zero hook dependency — works even in CI or on locked-down enterprise laptops where IT sets `allowManagedHooksOnly: true`.
+2. **External headless runner** (`claude-orch run "<task>"`): wraps `claude -p --output-format stream-json --verbose` with zero hook dependency — works even in CI or on locked-down enterprise laptops where IT sets `allowManagedHooksOnly: true`.
 
 ---
 
@@ -136,6 +136,7 @@ export CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS=1
 claude-orch ctl status [--session ID] [--json]
 claude-orch ctl doctor [--claude-dir PATH]
 claude-orch ctl profiles
+claude-orch ctl report [--json] [--last N] [--profile NAME]
 claude-orch ctl set-plan --verify-cmd "dotnet test" [--replan]
 claude-orch ctl off
 ```
@@ -168,6 +169,10 @@ claude-orch run --no-effort --full-prompt --planner-model opus --executor-model 
 ```
 
 By default `claude-orch run` runs in **lean mode** (`--system-prompt` replacing the full default prompt, `--strict-mcp-config`, `--disable-slash-commands`, minimal `--tools` per phase, free preflight `git ls-files` + `verify_cmd`, tiered effort `medium`/`high`/`low`, and warm `--resume` Opus replanning). Pass `--full-prompt` to opt out, or `--review auto` / `--review never` to control independent review.
+
+While a phase runs, each Claude tool call is printed to stderr as a live `[ORCH] [<phase> <elapsed>s] <Tool> <target>` line, and reviewer findings are printed as soon as a review fails.
+
+Every real (non `--dry-run`) run appends one JSON line to `runs.jsonl` in the `logs` directory next to the state directory (default `~/.claude/orchestrator/logs/runs.jsonl`). The record includes the full task text and reviewer findings. `claude-orch ctl report` summarizes pass rate, cost, duration and replans per profile, plus recent runs.
 
 It intentionally avoids `--json-schema` and passes prompts over stdin with comma-joined `--disallowedTools` (works on Claude Code `2.1.358+`, Bedrock, LiteLLM, and Windows without 32KB CLI arg limits). On Windows, it auto-discovers Claude Desktop's bundled `claude.exe` when `claude` isn't on `PATH`.
 

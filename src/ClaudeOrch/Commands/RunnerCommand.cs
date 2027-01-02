@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -6,6 +7,175 @@ using ClaudeOrch.Core;
 using ClaudeOrch.Models;
 
 namespace ClaudeOrch.Commands;
+
+public sealed record StreamParseResult(
+    bool Ok,
+    string Text,
+    string SessionId,
+    double CostUsd,
+    string Error,
+    int Turns,
+    long? DurationMs,
+    string Model,
+    bool HasResult);
+
+public sealed class StreamEventAccumulator
+{
+    private const int MaxTargetChars = 80;
+
+    private static readonly Regex WhitespaceRegex = new(@"\s+", RegexOptions.Compiled);
+    private static readonly string[] TargetKeys = { "file_path", "path", "pattern", "command" };
+
+    private readonly string _phaseLabel;
+    private readonly TextWriter? _progress;
+    private readonly Stopwatch _clock = Stopwatch.StartNew();
+    private bool _sawTypedEvent;
+    private JsonObject? _result;
+
+    public StreamEventAccumulator(string phaseLabel, TextWriter? progress = null)
+    {
+        _phaseLabel = phaseLabel;
+        _progress = progress;
+    }
+
+    public string SessionId { get; private set; } = string.Empty;
+    public string Model { get; private set; } = string.Empty;
+    public int ToolUses { get; private set; }
+    public bool HasResult => _result is not null;
+    public string ResultText { get; private set; } = string.Empty;
+    public string ResultSubtype { get; private set; } = string.Empty;
+    public bool ResultIsError { get; private set; }
+    public double CostUsd { get; private set; }
+    public int? NumTurns { get; private set; }
+    public long? DurationMs { get; private set; }
+
+    public void ProcessLine(string line)
+    {
+        if (string.IsNullOrWhiteSpace(line))
+        {
+            return;
+        }
+
+        try
+        {
+            if (JsonNode.Parse(line) is not JsonObject obj)
+            {
+                return;
+            }
+
+            var type = GetString(obj, "type");
+            if (type is null)
+            {
+                return;
+            }
+            _sawTypedEvent = true;
+
+            switch (type)
+            {
+                case "system" when GetString(obj, "subtype") == "init":
+                    SessionId = GetString(obj, "session_id") ?? SessionId;
+                    Model = GetString(obj, "model") ?? Model;
+                    break;
+                case "assistant":
+                    HandleAssistant(obj);
+                    break;
+                case "result":
+                    CaptureResult(obj);
+                    _result = obj;
+                    break;
+            }
+        }
+        catch (Exception ex) when (ex is JsonException or ArgumentException or InvalidOperationException)
+        {
+            // Tolerate malformed or unexpectedly shaped lines.
+        }
+    }
+
+    public StreamParseResult Complete(string stdout)
+    {
+        if (_result is not null)
+        {
+            var failed = ResultIsError || ResultSubtype.StartsWith("error", StringComparison.Ordinal);
+            var error = failed
+                ? RunnerCommand.FormatClaudeErrorReason(_result) ?? "claude reported an error"
+                : string.Empty;
+            return Build(!failed, ResultText, error);
+        }
+
+        var trimmed = stdout.Trim();
+        try
+        {
+            if (JsonNode.Parse(trimmed) is JsonObject obj && !obj.ContainsKey("type"))
+            {
+                CaptureResult(obj);
+                var text = GetString(obj, "result") ?? stdout.Trim();
+                return Build(!ResultIsError, text, ResultIsError ? text : string.Empty);
+            }
+        }
+        catch (Exception ex) when (ex is JsonException or ArgumentException or InvalidOperationException)
+        {
+            // Not a single JSON object.
+        }
+
+        return _sawTypedEvent
+            ? Build(false, string.Empty, "stream ended without a result event")
+            : Build(true, trimmed, string.Empty);
+    }
+
+    private StreamParseResult Build(bool ok, string text, string error)
+        => new(ok, text, SessionId, CostUsd, error, NumTurns ?? ToolUses, DurationMs, Model, HasResult);
+
+    private void CaptureResult(JsonObject obj)
+    {
+        SessionId = GetString(obj, "session_id") ?? SessionId;
+        ResultText = GetString(obj, "result") ?? string.Empty;
+        ResultSubtype = GetString(obj, "subtype") ?? string.Empty;
+        ResultIsError = obj["is_error"] is JsonValue ev && ev.TryGetValue<bool>(out var isError) && isError;
+        CostUsd = obj["total_cost_usd"] is JsonValue cv && cv.TryGetValue<double>(out var cost) ? cost : 0.0;
+        NumTurns = obj["num_turns"] is JsonValue tv && tv.TryGetValue<int>(out var turns) ? turns : null;
+        DurationMs = obj["duration_ms"] is JsonValue dv && dv.TryGetValue<long>(out var ms) ? ms : null;
+    }
+
+    private void HandleAssistant(JsonObject obj)
+    {
+        if (obj["message"] is not JsonObject message || message["content"] is not JsonArray content)
+        {
+            return;
+        }
+
+        foreach (var node in content)
+        {
+            if (node is not JsonObject block || GetString(block, "type") != "tool_use")
+            {
+                continue;
+            }
+
+            ToolUses++;
+            var name = GetString(block, "name") ?? "tool";
+            var target = CompactTarget(block["input"] as JsonObject);
+            var line = $"[ORCH] [{_phaseLabel} {(long)_clock.Elapsed.TotalSeconds}s] {name} {target}";
+            _progress?.WriteLine(line.TrimEnd());
+        }
+    }
+
+    private static string CompactTarget(JsonObject? input)
+    {
+        if (input is null)
+        {
+            return string.Empty;
+        }
+
+        var target = TargetKeys.Select(k => GetString(input, k)).FirstOrDefault(v => !string.IsNullOrWhiteSpace(v))
+            ?? input.Select(kv => GetString(input, kv.Key)).FirstOrDefault(v => v is not null)
+            ?? string.Empty;
+
+        target = WhitespaceRegex.Replace(target, " ").Trim();
+        return target.Length <= MaxTargetChars ? target : target[..(MaxTargetChars - 3)] + "...";
+    }
+
+    private static string? GetString(JsonObject obj, string key)
+        => obj[key] is JsonValue v && v.TryGetValue<string>(out var s) ? s : null;
+}
 
 public static class RunnerCommand
 {
@@ -37,7 +207,10 @@ public static class RunnerCommand
         string Text,
         string SessionId,
         double CostUsd,
-        string Error);
+        string Error,
+        int Turns,
+        double DurationSec,
+        string Model);
 
     private sealed class RunOptions
     {
@@ -313,6 +486,35 @@ public static class RunnerCommand
         var finalStatus = "FAILED";
         var verifyCmd = opts.VerifyCmd ?? string.Empty;
         var plannerSessionId = string.Empty;
+        var runClock = Stopwatch.StartNew();
+        var phases = new List<PhaseRecord>();
+        var allFindings = new List<string>();
+
+        void RecordRun(string status, string verdict)
+        {
+            if (opts.DryRun)
+            {
+                return;
+            }
+
+            StateStore.AppendRunRecord(new RunRecord
+            {
+                Timestamp = DateTimeOffset.UtcNow.ToString("O"),
+                Cwd = cwd,
+                Task = opts.Task,
+                Profile = profileName ?? "default",
+                Strategy = strategy,
+                ReviewMode = reviewMode,
+                Status = status,
+                ReviewVerdict = verdict,
+                ReviewFindings = allFindings,
+                Replans = replanCount,
+                TotalCostUsd = totalCost,
+                DurationSec = runClock.Elapsed.TotalSeconds,
+                WorktreeBranch = ProcessRunner.GetGitBranch(cwd),
+                Phases = phases,
+            });
+        }
 
         // Free upfront context: tracked files + initial verification output (0 tokens).
         var trackedFiles = ProcessRunner.GetGitTrackedFiles(cwd, 200);
@@ -341,6 +543,7 @@ public static class RunnerCommand
                 BuildPlanPrompt(opts.Task, opts.VerifyCmd, trackedFiles, initialVerifyNote),
                 initialModel,
                 initialEffort,
+                phaseLabel: "Plan",
                 disallowedTools: new[] { "Edit", "Write", "NotebookEdit", "Agent" },
                 permissionMode: null,
                 maxTurns: null,
@@ -355,9 +558,11 @@ public static class RunnerCommand
 
             totalCost += planRes.CostUsd;
             costTrail.Add(($"Plan({initialModel})", planRes.CostUsd));
+            phases.Add(ToPhase("Plan", initialEffort, planRes));
             if (!planRes.Ok)
             {
                 Console.Error.WriteLine($"[ORCH] Planner failed: {planRes.Error}");
+                RecordRun("PLAN_ERROR", reviewVerdict);
                 return 1;
             }
 
@@ -371,6 +576,7 @@ public static class RunnerCommand
             {
                 Console.WriteLine(!string.IsNullOrWhiteSpace(plan.DirectAnswer) ? plan.DirectAnswer : planRes.Text);
                 PrintSummary("ANSWERED", replanCount, maxReplans, "SKIPPED", totalCost, cwd, costTrail);
+                RecordRun("ANSWERED", "SKIPPED");
                 return 0;
             }
 
@@ -427,6 +633,7 @@ public static class RunnerCommand
                     out var openAiSession);
 
                 totalCost += execRes.CostUsd;
+                phases.Add(ToPhase($"Exec({tier.Name})", tier, opts, execRes));
                 if (execRes.Unavailable)
                 {
                     Log($"[ORCH] Tier '{tier.Name}' unavailable ({execRes.Error}); escalating.", opts.Verbose);
@@ -480,7 +687,7 @@ public static class RunnerCommand
                     WorkerExecResult retryRes;
                     if (string.Equals(tier.Provider, "openai", StringComparison.OrdinalIgnoreCase) && openAiSession is not null)
                     {
-                        retryRes = openAiSession.Send(fixPrompt);
+                        retryRes = SendTimed(openAiSession, tier, fixPrompt);
                     }
                     else
                     {
@@ -491,11 +698,13 @@ public static class RunnerCommand
                             verifyCmd,
                             cwd,
                             leanMode,
-                            string.IsNullOrEmpty(currentSessionId) ? null : currentSessionId);
+                            string.IsNullOrEmpty(currentSessionId) ? null : currentSessionId,
+                            phaseLabel: $"Retry({tier.Name})");
                     }
 
                     totalCost += retryRes.CostUsd;
                     costTrail.Add(($"Retry({tier.Name})", retryRes.CostUsd));
+                    phases.Add(ToPhase($"Retry({tier.Name})", tier, opts, retryRes));
                     if (!retryRes.Ok)
                     {
                         Log($"[ORCH] Retry failed on tier={tier.Name}: {retryRes.Error}", opts.Verbose);
@@ -554,7 +763,8 @@ public static class RunnerCommand
                     replanCount,
                     maxReplans,
                     ref totalCost,
-                    costTrail);
+                    costTrail,
+                    phases);
 
                 if (!replanRes.Ok)
                 {
@@ -598,6 +808,7 @@ public static class RunnerCommand
                     lastExecutorReport),
                 reviewerModel,
                 reviewEffort,
+                phaseLabel: "Review",
                 disallowedTools: new[] { "Edit", "Write", "NotebookEdit", "Agent" },
                 permissionMode: null,
                 maxTurns: null,
@@ -612,6 +823,7 @@ public static class RunnerCommand
 
             totalCost += revRes.CostUsd;
             costTrail.Add(($"Review({reviewerModel})", revRes.CostUsd));
+            phases.Add(ToPhase("Review", reviewEffort, revRes));
             if (!revRes.Ok)
             {
                 Console.Error.WriteLine($"[ORCH] Reviewer failed: {revRes.Error}");
@@ -628,14 +840,18 @@ public static class RunnerCommand
                 break;
             }
 
+            Console.WriteLine("Reviewer verdict: FAIL");
+            Console.WriteLine($"Summary: {review.Summary}");
+            foreach (var f in review.Findings)
+            {
+                Console.WriteLine($"- {f}");
+            }
+            allFindings.AddRange(review.Findings.Count > 0 ? review.Findings : new List<string> { review.Summary });
+
             if (replanCount >= maxReplans)
             {
                 finalStatus = "REVIEW_FAIL_EXHAUSTED";
-                Console.WriteLine("Reviewer findings (replan budget exhausted):");
-                foreach (var f in review.Findings)
-                {
-                    Console.WriteLine($"- {f}");
-                }
+                Console.WriteLine("Reviewer replan budget exhausted.");
                 break;
             }
 
@@ -660,7 +876,8 @@ public static class RunnerCommand
                 replanCount,
                 maxReplans,
                 ref totalCost,
-                costTrail);
+                costTrail,
+                phases);
 
             if (!revReplanRes.Ok)
             {
@@ -678,7 +895,49 @@ public static class RunnerCommand
         }
 
         PrintSummary(finalStatus, replanCount, maxReplans, reviewVerdict, totalCost, cwd, costTrail);
+        RecordRun(finalStatus, reviewVerdict);
         return finalStatus == "DONE" ? 0 : 1;
+    }
+
+    public static StreamParseResult ParseStreamOutput(string stdout, string phaseLabel = "", TextWriter? progress = null)
+    {
+        var accumulator = new StreamEventAccumulator(phaseLabel, progress);
+        foreach (var line in stdout.Split('\n'))
+        {
+            accumulator.ProcessLine(line.TrimEnd('\r'));
+        }
+        return accumulator.Complete(stdout);
+    }
+
+    private static PhaseRecord ToPhase(string label, string? effort, ClaudeInvocationResult res) => new()
+    {
+        Label = label,
+        Model = res.Model,
+        Effort = string.IsNullOrWhiteSpace(effort) ? string.Empty : effort,
+        CostUsd = res.CostUsd,
+        DurationSec = res.DurationSec,
+        Turns = res.Turns,
+    };
+
+    private static PhaseRecord ToPhase(string label, WorkerTier tier, RunOptions opts, WorkerExecResult res)
+    {
+        var isOpenAi = string.Equals(tier.Provider, "openai", StringComparison.OrdinalIgnoreCase);
+        return new PhaseRecord
+        {
+            Label = label,
+            Model = string.IsNullOrEmpty(res.Model) ? tier.Model : res.Model,
+            Effort = isOpenAi || opts.NoEffort || string.IsNullOrWhiteSpace(tier.Effort) ? string.Empty : tier.Effort,
+            CostUsd = res.CostUsd,
+            DurationSec = res.DurationSec,
+            Turns = res.Turns,
+        };
+    }
+
+    private static WorkerExecResult SendTimed(OpenAiWorkerSession session, WorkerTier tier, string prompt)
+    {
+        var clock = Stopwatch.StartNew();
+        var res = session.Send(prompt);
+        return res with { DurationSec = clock.Elapsed.TotalSeconds, Model = tier.Model };
     }
 
     private static ClaudeInvocationResult InvokePlannerReplan(
@@ -692,7 +951,8 @@ public static class RunnerCommand
         int replanCount,
         int maxReplans,
         ref double totalCost,
-        List<(string Label, double CostUsd)> costTrail)
+        List<(string Label, double CostUsd)> costTrail,
+        List<PhaseRecord> phases)
     {
         var warmResume = !string.IsNullOrEmpty(plannerSessionId);
         Log($"[ORCH] Circuit breaker -> Phase 2b: REPLAN {replanCount}/{maxReplans} (model={plannerModel}, effort={replanEffort ?? "default"}, warm_resume={warmResume})", opts.Verbose);
@@ -702,6 +962,7 @@ public static class RunnerCommand
             replanPrompt,
             plannerModel,
             replanEffort,
+            phaseLabel: "Replan",
             disallowedTools: new[] { "Edit", "Write", "NotebookEdit", "Agent" },
             permissionMode: null,
             maxTurns: null,
@@ -716,6 +977,7 @@ public static class RunnerCommand
 
         totalCost += res.CostUsd;
         costTrail.Add((warmResume ? $"ReplanWarm({plannerModel})" : $"Replan({plannerModel})", res.CostUsd));
+        phases.Add(ToPhase("Replan", replanEffort, res));
 
         if (!res.Ok && warmResume)
         {
@@ -725,6 +987,7 @@ public static class RunnerCommand
                 replanPrompt,
                 plannerModel,
                 replanEffort,
+                phaseLabel: "Replan",
                 disallowedTools: new[] { "Edit", "Write", "NotebookEdit", "Agent" },
                 permissionMode: null,
                 maxTurns: null,
@@ -738,6 +1001,7 @@ public static class RunnerCommand
                 allowMcp: opts.AllowMcp);
             totalCost += res.CostUsd;
             costTrail.Add(($"ReplanCold({plannerModel})", res.CostUsd));
+            phases.Add(ToPhase("Replan", replanEffort, res));
         }
 
         if (res.Ok && !string.IsNullOrEmpty(res.SessionId))
@@ -819,10 +1083,10 @@ public static class RunnerCommand
         if (string.Equals(tier.Provider, "openai", StringComparison.OrdinalIgnoreCase))
         {
             openAiSession = new OpenAiWorkerSession(tier, cwd, opts.Verbose);
-            return openAiSession.Send(prompt);
+            return SendTimed(openAiSession, tier, prompt);
         }
 
-        return InvokeClaudeAsWorker(tier, prompt, opts, verifyCmd, cwd, leanMode, resumeSessionId: null);
+        return InvokeClaudeAsWorker(tier, prompt, opts, verifyCmd, cwd, leanMode, resumeSessionId: null, phaseLabel: $"Exec({tier.Name})");
     }
 
     private static WorkerExecResult InvokeClaudeAsWorker(
@@ -832,7 +1096,8 @@ public static class RunnerCommand
         string verifyCmd,
         string cwd,
         bool leanMode,
-        string? resumeSessionId)
+        string? resumeSessionId,
+        string phaseLabel)
     {
         Dictionary<string, string?>? envOverrides = null;
         if (!string.IsNullOrWhiteSpace(tier.BaseUrl))
@@ -865,6 +1130,7 @@ public static class RunnerCommand
             prompt,
             tier.Model,
             effort: opts.NoEffort ? null : tier.Effort,
+            phaseLabel: phaseLabel,
             disallowedTools: new[] { "Agent" },
             permissionMode: opts.PermissionMode,
             maxTurns: tier.MaxTurns > 0 ? tier.MaxTurns : opts.ExecutorMaxTurns,
@@ -878,7 +1144,7 @@ public static class RunnerCommand
             allowMcp: opts.AllowMcp,
             envOverrides: envOverrides);
 
-        return new WorkerExecResult(res.Ok, Unavailable: false, res.Text, res.SessionId, res.CostUsd, res.Error, Turns: 0);
+        return new WorkerExecResult(res.Ok, Unavailable: false, res.Text, res.SessionId, res.CostUsd, res.Error, res.Turns, res.DurationSec, res.Model);
     }
 
     public static bool ShouldRunReview(
@@ -993,6 +1259,9 @@ public static class RunnerCommand
                 if (parsed is not null && !string.IsNullOrWhiteSpace(parsed.Verdict))
                 {
                     parsed.Verdict = parsed.Verdict.Trim().ToUpperInvariant();
+                    parsed.Summary ??= string.Empty;
+                    parsed.Findings ??= new List<string>();
+                    parsed.Findings.RemoveAll(f => f is null);
                     return parsed;
                 }
             }
@@ -1155,6 +1424,7 @@ public static class RunnerCommand
         string prompt,
         string model,
         string? effort,
+        string phaseLabel,
         IReadOnlyList<string> disallowedTools,
         string? permissionMode,
         int? maxTurns,
@@ -1172,7 +1442,8 @@ public static class RunnerCommand
         var args = new List<string>
         {
             "-p",
-            "--output-format", "json",
+            "--output-format", "stream-json",
+            "--verbose",
             "--model", model,
         };
 
@@ -1230,101 +1501,149 @@ public static class RunnerCommand
             Console.Error.WriteLine($"[ORCH] exec: {resolvedBin} {string.Join(' ', args)} <stdin:{prompt.Length} chars>");
         }
 
+        var accumulator = new StreamEventAccumulator(phaseLabel, Console.Error);
+        var clock = Stopwatch.StartNew();
         ProcessResult proc;
         try
         {
-            proc = ProcessRunner.RunProcess(resolvedBin, args, cwd, stdin: prompt, timeoutSec, envOverrides);
+            proc = ProcessRunner.RunProcessStreaming(
+                resolvedBin, args, cwd, stdin: prompt, timeoutSec, accumulator.ProcessLine, envOverrides);
         }
         catch (Exception ex)
         {
-            return new ClaudeInvocationResult(false, string.Empty, string.Empty, 0, ex.Message);
+            return new ClaudeInvocationResult(false, string.Empty, string.Empty, 0, ex.Message, 0, clock.Elapsed.TotalSeconds, model);
         }
+
+        var parsed = accumulator.Complete(proc.StdOut);
+        var durationSec = parsed.DurationMs is long ms ? ms / 1000.0 : clock.Elapsed.TotalSeconds;
+        var usedModel = string.IsNullOrEmpty(parsed.Model) ? model : parsed.Model;
+
+        ClaudeInvocationResult Result(bool ok, string text, string sessionId, double cost, string error)
+            => new(ok, text, sessionId, cost, error, parsed.Turns, durationSec, usedModel);
 
         if (proc.TimedOut)
         {
-            return new ClaudeInvocationResult(false, string.Empty, string.Empty, 0, $"claude timed out after {timeoutSec}s");
+            return Result(false, string.Empty, parsed.SessionId, parsed.CostUsd, $"claude timed out after {timeoutSec}s");
         }
 
         if (proc.ExitCode != 0)
         {
             var (err, errSessionId, errCost) = ParseNonZeroClaudeError(proc);
-            return new ClaudeInvocationResult(false, string.Empty, errSessionId, errCost, $"exit {proc.ExitCode}: {err}");
+            return Result(false, string.Empty, errSessionId, errCost, $"exit {proc.ExitCode}: {err}");
         }
 
-        try
-        {
-            var obj = JsonNode.Parse(proc.StdOut) as JsonObject;
-            if (obj is null)
-            {
-                return new ClaudeInvocationResult(true, proc.StdOut.Trim(), string.Empty, 0, string.Empty);
-            }
-
-            var isError = obj["is_error"] is JsonValue ev && ev.TryGetValue<bool>(out var eb) && eb;
-            var resultText = obj["result"]?.GetValue<string>() ?? proc.StdOut.Trim();
-            var sessionId = obj["session_id"]?.GetValue<string>() ?? string.Empty;
-            var cost = 0.0;
-            if (obj["total_cost_usd"] is JsonValue cv && cv.TryGetValue<double>(out var cd))
-            {
-                cost = cd;
-            }
-
-            if (isError)
-            {
-                return new ClaudeInvocationResult(false, resultText, sessionId, cost, resultText);
-            }
-            return new ClaudeInvocationResult(true, resultText, sessionId, cost, string.Empty);
-        }
-        catch (JsonException)
-        {
-            return new ClaudeInvocationResult(true, proc.StdOut.Trim(), string.Empty, 0, string.Empty);
-        }
+        return Result(parsed.Ok, parsed.Text, parsed.SessionId, parsed.CostUsd, parsed.Error);
     }
 
     public static (string Error, string SessionId, double CostUsd) ParseNonZeroClaudeError(ProcessResult proc)
     {
         var sessionId = string.Empty;
         var cost = 0.0;
-        if (!string.IsNullOrWhiteSpace(proc.StdOut))
+        JsonObject? resultObj = null;
+        var sawTypedEvent = false;
+
+        var whole = TryParseObject(proc.StdOut);
+        var wholeType = whole is null ? null : GetStringProperty(whole, "type");
+        if (whole is not null && (!whole.ContainsKey("type") || wholeType == "result"))
         {
-            try
+            resultObj = whole;
+        }
+        else
+        {
+            foreach (var line in proc.StdOut.Split('\n'))
             {
-                if (JsonNode.Parse(proc.StdOut) is JsonObject obj)
+                var obj = TryParseObject(line);
+                var type = obj is null ? null : GetStringProperty(obj, "type");
+                if (obj is null || type is null)
                 {
-                    sessionId = obj["session_id"] is JsonValue sv && sv.TryGetValue<string>(out var sid) ? sid : string.Empty;
-                    if (obj["total_cost_usd"] is JsonValue cv && cv.TryGetValue<double>(out var cd))
-                    {
-                        cost = cd;
-                    }
-
-                    var result = obj["result"] is JsonValue rv && rv.TryGetValue<string>(out var rs) ? rs : null;
-                    if (!string.IsNullOrWhiteSpace(result))
-                    {
-                        var apiErr = obj["api_error"] is JsonValue av && av.TryGetValue<string>(out var a) ? a : null;
-                        var msg = string.IsNullOrWhiteSpace(apiErr)
-                            ? ProcessRunner.Truncate(result, 800)
-                            : $"{ProcessRunner.Truncate(result, 700)} ({apiErr})";
-                        return (msg, sessionId, cost);
-                    }
-
-                    var subtype = obj["subtype"] is JsonValue stv && stv.TryGetValue<string>(out var st) ? st : null;
-                    var term = obj["terminal_reason"] is JsonValue trv && trv.TryGetValue<string>(out var tr) ? tr : null;
-                    if (!string.IsNullOrWhiteSpace(subtype) || !string.IsNullOrWhiteSpace(term))
-                    {
-                        var reason = string.IsNullOrWhiteSpace(subtype) ? term! :
-                            (string.IsNullOrWhiteSpace(term) ? subtype! : $"{subtype} ({term})");
-                        return (reason, sessionId, cost);
-                    }
+                    continue;
+                }
+                sawTypedEvent = true;
+                if (type == "result")
+                {
+                    resultObj = obj;
+                }
+                else if (type == "system" && GetStringProperty(obj, "subtype") == "init")
+                {
+                    sessionId = GetStringProperty(obj, "session_id") ?? sessionId;
                 }
             }
-            catch (JsonException)
+        }
+
+        if (resultObj is not null)
+        {
+            sessionId = GetStringProperty(resultObj, "session_id") ?? sessionId;
+            if (resultObj["total_cost_usd"] is JsonValue cv && cv.TryGetValue<double>(out var cd))
             {
-                // Fall back to raw stderr/stdout below.
+                cost = cd;
             }
+
+            var reason = FormatClaudeErrorReason(resultObj);
+            if (reason is not null)
+            {
+                return (reason, sessionId, cost);
+            }
+        }
+        else if (sawTypedEvent)
+        {
+            var message = string.IsNullOrWhiteSpace(proc.StdErr)
+                ? "stream ended without a result event"
+                : ProcessRunner.Truncate(proc.StdErr, 800);
+            return (message, sessionId, cost);
         }
 
         var fallback = string.IsNullOrWhiteSpace(proc.StdErr) ? proc.StdOut : proc.StdErr;
         return (ProcessRunner.Truncate(fallback, 800), sessionId, cost);
     }
+
+    internal static string? FormatClaudeErrorReason(JsonObject obj)
+    {
+        try
+        {
+            var result = GetStringProperty(obj, "result");
+            if (!string.IsNullOrWhiteSpace(result))
+            {
+                var apiErr = GetStringProperty(obj, "api_error");
+                return string.IsNullOrWhiteSpace(apiErr)
+                    ? ProcessRunner.Truncate(result, 800)
+                    : $"{ProcessRunner.Truncate(result, 700)} ({apiErr})";
+            }
+
+            var subtype = GetStringProperty(obj, "subtype");
+            var term = GetStringProperty(obj, "terminal_reason");
+            if (string.IsNullOrWhiteSpace(subtype))
+            {
+                return string.IsNullOrWhiteSpace(term) ? null : term;
+            }
+            return string.IsNullOrWhiteSpace(term) ? subtype : $"{subtype} ({term})";
+        }
+        catch (ArgumentException)
+        {
+            // Duplicate property names surface lazily.
+            return null;
+        }
+    }
+
+    private static JsonObject? TryParseObject(string json)
+    {
+        if (string.IsNullOrWhiteSpace(json))
+        {
+            return null;
+        }
+        try
+        {
+            var obj = JsonNode.Parse(json) as JsonObject;
+            _ = obj?.ContainsKey("type");
+            return obj;
+        }
+        catch (Exception ex) when (ex is JsonException or ArgumentException)
+        {
+            return null;
+        }
+    }
+
+    private static string? GetStringProperty(JsonObject obj, string key)
+        => obj[key] is JsonValue v && v.TryGetValue<string>(out var s) ? s : null;
 
     private static string BuildPlanPrompt(string task, string? verifyCmdOverride, string trackedFiles, string initialVerifyNote)
     {
