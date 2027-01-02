@@ -316,14 +316,108 @@ public sealed class RunnerTests : IDisposable
             Assert.True(File.Exists(Path.Combine(_repoDir, "flag-ok")));
 
             var argsLog = File.ReadAllText(Path.Combine(_tempDir, "args-replan.log"));
-            Assert.Contains("--resume", argsLog);
-            Assert.Contains("s-plan", argsLog);
+            Assert.DoesNotContain("s-plan", ResumedSessions("replan"));
+            Assert.Contains("Replan(opus)=", res.StdOut);
+            Assert.DoesNotContain("ReplanWarm(", res.StdOut);
             Assert.DoesNotContain("--json-schema", argsLog);
         }
         finally
         {
             Environment.SetEnvironmentVariable("MOCK_SCENARIO", null);
         }
+    }
+
+    [Fact]
+    public void Runner_WarmReplan_ResumesPlannerSession()
+    {
+        Environment.SetEnvironmentVariable("MOCK_SCENARIO", "replan");
+        try
+        {
+            var res = RunCli("run", "--cwd", _repoDir, "--claude-bin", _mockClaudePath, "--max-failures", "2", "--warm-replan", "Create flag-ok");
+
+            Assert.Equal(0, res.ExitCode);
+            Assert.Contains("s-plan", ResumedSessions("replan"));
+            Assert.Contains("ReplanWarm(opus)=", res.StdOut);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("MOCK_SCENARIO", null);
+        }
+    }
+
+    [Fact]
+    public void Runner_FastVerifyFailure_ShortCircuitsFullVerify()
+    {
+        Environment.SetEnvironmentVariable("MOCK_SCENARIO", "replan");
+        try
+        {
+            var res = RunCli(
+                "run", "--cwd", _repoDir, "--claude-bin", _mockClaudePath, "--max-failures", "2",
+                "--fast-verify-cmd", LoggingFlagCheck("fast.log"),
+                "--verify-cmd", LoggingFlagCheck("full.log"),
+                "Create flag-ok");
+
+            Assert.Equal(0, res.ExitCode);
+            Assert.Contains("Status:         DONE", res.StdOut);
+            Assert.Contains("Replans:        1/3", res.StdOut);
+            // Preflight, first attempt, retry, post-replan.
+            Assert.Equal(4, File.ReadAllLines(Path.Combine(_tempDir, "fast.log")).Length);
+            Assert.Single(File.ReadAllLines(Path.Combine(_tempDir, "full.log")));
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("MOCK_SCENARIO", null);
+        }
+    }
+
+    [Fact]
+    public void Runner_FastVerifyPass_StillGatesOnFullVerify()
+    {
+        Environment.SetEnvironmentVariable("MOCK_SCENARIO", "happy");
+        try
+        {
+            var failingFullCmd = OperatingSystem.IsWindows()
+                ? "echo x>>..\\full.log& exit 1"
+                : "echo x >> ../full.log; exit 1";
+            var res = RunCli(
+                "run", "--cwd", _repoDir, "--claude-bin", _mockClaudePath, "--max-failures", "2", "--max-replans", "0",
+                "--fast-verify-cmd", LoggingFlagCheck("fast.log"),
+                "--verify-cmd", failingFullCmd,
+                "Update app.txt");
+
+            Assert.Equal(1, res.ExitCode);
+            Assert.Contains("FAILED_VERIFY_EXHAUSTED", res.StdOut);
+            Assert.Contains("Retry(sonnet)", res.StdOut);
+            Assert.DoesNotContain("Phase 3: REVIEW", res.StdOut);
+            Assert.Equal(3, File.ReadAllLines(Path.Combine(_tempDir, "fast.log")).Length);
+            Assert.Equal(2, File.ReadAllLines(Path.Combine(_tempDir, "full.log")).Length);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("MOCK_SCENARIO", null);
+        }
+    }
+
+    private static string LoggingFlagCheck(string logName)
+        => OperatingSystem.IsWindows()
+            ? $"echo x>>..\\{logName}& if exist flag-ok (exit 0) else (exit 1)"
+            : $"echo x >> ../{logName}; test -f flag-ok";
+
+    private List<string> ResumedSessions(string scenario)
+    {
+        var sessions = new List<string>();
+        foreach (var line in File.ReadAllLines(Path.Combine(_tempDir, $"args-{scenario}.log")))
+        {
+            var args = JsonNode.Parse(line)!.AsArray().Select(n => n!.GetValue<string>()).ToList();
+            for (var i = 0; i + 1 < args.Count; i++)
+            {
+                if (args[i] == "--resume")
+                {
+                    sessions.Add(args[i + 1]);
+                }
+            }
+        }
+        return sessions;
     }
 
     [Fact]
@@ -581,6 +675,38 @@ public sealed class RunnerTests : IDisposable
 
         Assert.True(profiles.TryGetValue("balanced", out var balanced));
         Assert.Equal("medium", balanced!.ReviewEffort);
+    }
+
+    [Fact]
+    public void GetEffectiveProfiles_IncludesPlanFirstCheapAndLocalProfiles()
+    {
+        var profiles = RunnerCommand.GetEffectiveProfiles(new ClaudeOrch.Models.OrchestratorConfig());
+
+        foreach (var name in new[] { "plan-local", "plan-cheap" })
+        {
+            Assert.True(profiles.TryGetValue(name, out var profile));
+            Assert.Equal("plan-first", profile!.Strategy);
+            Assert.Equal("always", profile.ReviewMode);
+            Assert.Equal("opus", profile.PlannerModel);
+            Assert.Equal("opus", profile.ReviewerModel);
+            Assert.Equal("medium", profile.PlanEffort);
+            Assert.Equal("high", profile.ReplanEffort);
+            Assert.Equal("medium", profile.ReviewEffort);
+        }
+
+        Assert.Collection(
+            profiles["plan-local"].Workers,
+            w =>
+            {
+                Assert.Equal("local", w.Name);
+                Assert.Equal("openai", w.Provider);
+                Assert.Equal(1, w.MaxFailures);
+            },
+            w => Assert.Equal(("sonnet", 30, 2, 420), (w.Model, w.MaxTurns, w.MaxFailures, w.TimeoutSec)));
+        Assert.Collection(
+            profiles["plan-cheap"].Workers,
+            w => Assert.Equal(("haiku", 20, 1, 300), (w.Model, w.MaxTurns, w.MaxFailures, w.TimeoutSec)),
+            w => Assert.Equal(("sonnet", 30, 2, 420), (w.Model, w.MaxTurns, w.MaxFailures, w.TimeoutSec)));
     }
 
     private const string InitEvent =

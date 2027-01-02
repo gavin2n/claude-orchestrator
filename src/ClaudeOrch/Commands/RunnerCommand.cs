@@ -224,6 +224,8 @@ public static class RunnerCommand
         public string? ExecutorModel { get; set; }
         public string? ReviewerModel { get; set; }
         public string? VerifyCmd { get; set; }
+        public string? FastVerifyCmd { get; set; }
+        public bool WarmReplan { get; set; }
         public int? MaxFailures { get; set; }
         public int? MaxReplans { get; set; }
         public int? ExecutorMaxTurns { get; set; }
@@ -249,7 +251,7 @@ public static class RunnerCommand
         {
             ["balanced"] = new EscalationProfile
             {
-                Description = "Opus lean plan (medium) -> Sonnet exec -> external verify -> warm Opus replan (high) -> Opus review (medium).",
+                Description = "Opus lean plan (medium) -> Sonnet exec -> external verify -> Opus replan (high) -> Opus review (medium).",
                 Strategy = "plan-first",
                 ReviewMode = "always",
                 PlannerModel = "opus",
@@ -264,7 +266,7 @@ public static class RunnerCommand
             },
             ["thorough"] = new EscalationProfile
             {
-                Description = "Deep audit profile: Opus plan (high) -> Sonnet exec -> external verify -> warm Opus replan (high) -> Opus review (high).",
+                Description = "Deep audit profile: Opus plan (high) -> Sonnet exec -> external verify -> Opus replan (high) -> Opus review (high).",
                 Strategy = "plan-first",
                 ReviewMode = "always",
                 PlannerModel = "opus",
@@ -279,7 +281,7 @@ public static class RunnerCommand
             },
             ["pro-saver"] = new EscalationProfile
             {
-                Description = "Adaptive Haiku -> Sonnet -> warm Opus replan escalation with conditional review (stretches Claude Pro quota).",
+                Description = "Adaptive Haiku -> Sonnet -> Opus replan escalation with conditional review (stretches Claude Pro quota).",
                 Strategy = "adaptive",
                 ReviewMode = "auto",
                 TriageModel = "haiku",
@@ -369,6 +371,38 @@ public static class RunnerCommand
                         CostPer1MOutput = 0.42,
                     },
                     new() { Name = "sonnet", Provider = "claude", Model = "sonnet", MaxTurns = 25, MaxFailures = 2, TimeoutSec = 420 },
+                },
+            },
+            ["plan-local"] = new EscalationProfile
+            {
+                Description = "Opus plan (medium) -> Local OpenAI-compatible worker -> Sonnet -> Opus replan (high) -> Opus review (medium).",
+                Strategy = "plan-first",
+                ReviewMode = "always",
+                PlannerModel = "opus",
+                ReviewerModel = "opus",
+                PlanEffort = "medium",
+                ReplanEffort = "high",
+                ReviewEffort = "medium",
+                Workers = new List<WorkerTier>
+                {
+                    BuildDefaultLocalTier(),
+                    new() { Name = "sonnet", Provider = "claude", Model = "sonnet", MaxTurns = 30, MaxFailures = 2, TimeoutSec = 420 },
+                },
+            },
+            ["plan-cheap"] = new EscalationProfile
+            {
+                Description = "Opus plan (medium) -> Haiku -> Sonnet -> Opus replan (high) -> Opus review (medium).",
+                Strategy = "plan-first",
+                ReviewMode = "always",
+                PlannerModel = "opus",
+                ReviewerModel = "opus",
+                PlanEffort = "medium",
+                ReplanEffort = "high",
+                ReviewEffort = "medium",
+                Workers = new List<WorkerTier>
+                {
+                    new() { Name = "haiku", Provider = "claude", Model = "haiku", MaxTurns = 20, MaxFailures = 1, TimeoutSec = 300 },
+                    new() { Name = "sonnet", Provider = "claude", Model = "sonnet", MaxTurns = 30, MaxFailures = 2, TimeoutSec = 420 },
                 },
             },
         };
@@ -485,6 +519,7 @@ public static class RunnerCommand
         var reviewVerdict = reviewMode == "never" ? "SKIPPED" : "N/A";
         var finalStatus = "FAILED";
         var verifyCmd = opts.VerifyCmd ?? string.Empty;
+        var fastVerifyCmd = opts.FastVerifyCmd ?? string.Empty;
         var plannerSessionId = string.Empty;
         var runClock = Stopwatch.StartNew();
         var phases = new List<PhaseRecord>();
@@ -519,14 +554,24 @@ public static class RunnerCommand
         // Free upfront context: tracked files + initial verification output (0 tokens).
         var trackedFiles = ProcessRunner.GetGitTrackedFiles(cwd, 200);
         var initialVerifyNote = string.Empty;
-        if (!string.IsNullOrWhiteSpace(verifyCmd) && !opts.DryRun)
+        if ((!string.IsNullOrWhiteSpace(verifyCmd) || !string.IsNullOrWhiteSpace(fastVerifyCmd)) && !opts.DryRun)
         {
-            Log($"[ORCH] Preflight verify: {verifyCmd}", opts.Verbose);
-            var preRes = ProcessRunner.RunShell(verifyCmd, cwd, cfg.VerifyTimeoutSec);
-            var formatted = FormatVerifyOutput(preRes);
-            initialVerifyNote = (!preRes.TimedOut && preRes.ExitCode == 0)
-                ? "Initial verification check passed (exit 0)."
-                : $"Initial verification FAILED:\n{ProcessRunner.Truncate(formatted, 2000)}";
+            var pre = RunVerifyGates(fastVerifyCmd, verifyCmd, cwd, cfg.VerifyTimeoutSec, "Preflight verify", opts.Verbose);
+            if (pre.Passed)
+            {
+                initialVerifyNote = "Initial verification check passed (exit 0).";
+            }
+            else if (string.IsNullOrWhiteSpace(fastVerifyCmd))
+            {
+                initialVerifyNote = $"Initial verification FAILED:\n{ProcessRunner.Truncate(pre.Output, 2000)}";
+            }
+            else
+            {
+                var skippedNote = pre.Command == fastVerifyCmd && !string.IsNullOrWhiteSpace(verifyCmd)
+                    ? " (the full verification command was not run)"
+                    : string.Empty;
+                initialVerifyNote = $"Initial verification FAILED on `{pre.Command}`{skippedNote}:\n{ProcessRunner.Truncate(pre.Output, 2000)}";
+            }
         }
 
         PlanOutput plan;
@@ -540,7 +585,7 @@ public static class RunnerCommand
 
             var planRes = InvokeClaude(
                 opts.ClaudeBin,
-                BuildPlanPrompt(opts.Task, opts.VerifyCmd, trackedFiles, initialVerifyNote),
+                BuildPlanPrompt(opts.Task, opts.VerifyCmd, fastVerifyCmd, trackedFiles, initialVerifyNote),
                 initialModel,
                 initialEffort,
                 phaseLabel: "Plan",
@@ -618,8 +663,8 @@ public static class RunnerCommand
                     : Math.Max(1, tier.MaxFailures);
 
                 var prompt = (skipInitialPlan && replanCount == 0 && plan.Steps.Count == 0)
-                    ? BuildAdaptiveWorkerPrompt(opts.Task, verifyCmd, trackedFiles, initialVerifyNote)
-                    : BuildExecutorPrompt(opts.Task, plan, verifyCmd, leanMode);
+                    ? BuildAdaptiveWorkerPrompt(opts.Task, verifyCmd, fastVerifyCmd, trackedFiles, initialVerifyNote)
+                    : BuildExecutorPrompt(opts.Task, plan, verifyCmd, fastVerifyCmd, leanMode);
 
                 Log($"[ORCH] Phase 2: EXECUTE tier={tier.Name} (provider={tier.Provider}, model={tier.Model}, max_turns={tier.MaxTurns}, replan={replanCount}/{maxReplans})", opts.Verbose);
 
@@ -653,7 +698,7 @@ public static class RunnerCommand
                 var currentSessionId = execRes.SessionId;
                 var consecutiveFailures = 0;
 
-                if (string.IsNullOrWhiteSpace(verifyCmd))
+                if (string.IsNullOrWhiteSpace(verifyCmd) && string.IsNullOrWhiteSpace(fastVerifyCmd))
                 {
                     Log("[ORCH] No verify_cmd configured; skipping deterministic shell gate.", opts.Verbose);
                     verifyPassed = true;
@@ -662,12 +707,10 @@ public static class RunnerCommand
 
                 while (true)
                 {
-                    Log($"[ORCH] Verifying: {verifyCmd}", opts.Verbose);
-                    var vRes = ProcessRunner.RunShell(verifyCmd, cwd, cfg.VerifyTimeoutSec);
-                    var combined = FormatVerifyOutput(vRes);
-                    lastVerifyOutput = combined;
+                    var gate = RunVerifyGates(fastVerifyCmd, verifyCmd, cwd, cfg.VerifyTimeoutSec, "Verifying", opts.Verbose);
+                    lastVerifyOutput = gate.Output;
 
-                    if (!vRes.TimedOut && vRes.ExitCode == 0)
+                    if (gate.Passed)
                     {
                         Log($"[ORCH] Verification PASSED (tier={tier.Name}).", opts.Verbose);
                         verifyPassed = true;
@@ -675,7 +718,7 @@ public static class RunnerCommand
                     }
 
                     consecutiveFailures++;
-                    failureHistory.Add($"Tier {tier.Name} attempt {consecutiveFailures}/{tierMaxFailures} ({verifyCmd}):\n{ProcessRunner.Truncate(combined, 1500)}");
+                    failureHistory.Add($"Tier {tier.Name} attempt {consecutiveFailures}/{tierMaxFailures} ({gate.Command}):\n{ProcessRunner.Truncate(gate.Output, 1500)}");
                     Log($"[ORCH] Verification FAILED ({consecutiveFailures}/{tierMaxFailures}) on tier={tier.Name}.", opts.Verbose);
 
                     if (consecutiveFailures >= tierMaxFailures)
@@ -683,7 +726,7 @@ public static class RunnerCommand
                         break;
                     }
 
-                    var fixPrompt = BuildRetryPrompt(verifyCmd, combined, consecutiveFailures, tierMaxFailures, leanMode);
+                    var fixPrompt = BuildRetryPrompt(gate.Command, gate.Output,consecutiveFailures, tierMaxFailures, leanMode);
                     WorkerExecResult retryRes;
                     if (string.Equals(tier.Provider, "openai", StringComparison.OrdinalIgnoreCase) && openAiSession is not null)
                     {
@@ -954,7 +997,7 @@ public static class RunnerCommand
         List<(string Label, double CostUsd)> costTrail,
         List<PhaseRecord> phases)
     {
-        var warmResume = !string.IsNullOrEmpty(plannerSessionId);
+        var warmResume = opts.WarmReplan && !string.IsNullOrEmpty(plannerSessionId);
         Log($"[ORCH] Circuit breaker -> Phase 2b: REPLAN {replanCount}/{maxReplans} (model={plannerModel}, effort={replanEffort ?? "default"}, warm_resume={warmResume})", opts.Verbose);
 
         var res = InvokeClaude(
@@ -1120,7 +1163,7 @@ public static class RunnerCommand
             }
         }
 
-        var hasVerify = !string.IsNullOrWhiteSpace(verifyCmd);
+        var hasVerify = !string.IsNullOrWhiteSpace(verifyCmd) || !string.IsNullOrWhiteSpace(opts.FastVerifyCmd);
         var execTools = leanMode
             ? (hasVerify ? "Read,Edit,Write,Grep,Glob" : "Read,Edit,Write,Grep,Glob,Bash")
             : null;
@@ -1645,7 +1688,49 @@ public static class RunnerCommand
     private static string? GetStringProperty(JsonObject obj, string key)
         => obj[key] is JsonValue v && v.TryGetValue<string>(out var s) ? s : null;
 
-    private static string BuildPlanPrompt(string task, string? verifyCmdOverride, string trackedFiles, string initialVerifyNote)
+    private static (bool Passed, string Command, string Output) RunVerifyGates(
+        string fastVerifyCmd,
+        string verifyCmd,
+        string cwd,
+        int timeoutSec,
+        string logLabel,
+        bool verbose)
+    {
+        var command = string.Empty;
+        var output = string.Empty;
+        foreach (var cmd in new[] { fastVerifyCmd, verifyCmd })
+        {
+            if (string.IsNullOrWhiteSpace(cmd))
+            {
+                continue;
+            }
+
+            Log($"[ORCH] {logLabel}: {cmd}", verbose);
+            var res = ProcessRunner.RunShell(cmd, cwd, timeoutSec);
+            command = cmd;
+            output = FormatVerifyOutput(res);
+            if (res.TimedOut || res.ExitCode != 0)
+            {
+                return (false, command, output);
+            }
+        }
+
+        return (true, command, output);
+    }
+
+    private static string DescribeVerifyCommands(string fastVerifyCmd, string verifyCmd)
+    {
+        if (string.IsNullOrWhiteSpace(fastVerifyCmd))
+        {
+            return string.IsNullOrWhiteSpace(verifyCmd) ? string.Empty : $"`{verifyCmd}`";
+        }
+
+        return string.IsNullOrWhiteSpace(verifyCmd)
+            ? $"`{fastVerifyCmd}`"
+            : $"`{fastVerifyCmd}` first and then `{verifyCmd}`";
+    }
+
+    private static string BuildPlanPrompt(string task, string? verifyCmdOverride, string fastVerifyCmd, string trackedFiles, string initialVerifyNote)
     {
         var verifyNote = string.IsNullOrWhiteSpace(verifyCmdOverride)
             ? "Choose the single best deterministic verification command for this repo (e.g. dotnet test, pytest -q, npm test)."
@@ -1655,6 +1740,10 @@ public static class RunnerCommand
         sb.AppendLine("You are the read-only Planner in a two-phase planner/executor harness.");
         sb.AppendLine("Explore the repository with read-only tools ONLY. Do not modify any files.");
         sb.AppendLine(verifyNote);
+        if (!string.IsNullOrWhiteSpace(fastVerifyCmd))
+        {
+            sb.AppendLine($"The harness runs `{fastVerifyCmd}` as a quick pre-check before verify_cmd; verify_cmd must remain the full verification gate.");
+        }
         if (!string.IsNullOrWhiteSpace(trackedFiles))
         {
             sb.AppendLine();
@@ -1695,7 +1784,7 @@ public static class RunnerCommand
         return sb.ToString();
     }
 
-    private static string BuildAdaptiveWorkerPrompt(string task, string verifyCmd, string trackedFiles, string initialVerifyNote)
+    private static string BuildAdaptiveWorkerPrompt(string task, string verifyCmd, string fastVerifyCmd, string trackedFiles, string initialVerifyNote)
     {
         var sb = new StringBuilder();
         sb.AppendLine("You are the Executor. Fix the task cleanly with minimal edits.");
@@ -1713,23 +1802,25 @@ public static class RunnerCommand
         sb.AppendLine();
         sb.AppendLine("Task:");
         sb.AppendLine(task);
-        if (!string.IsNullOrWhiteSpace(verifyCmd))
+        var verifyDesc = DescribeVerifyCommands(fastVerifyCmd, verifyCmd);
+        if (verifyDesc.Length > 0)
         {
             sb.AppendLine();
-            sb.AppendLine($"Do NOT run shell or test commands yourself — the external harness runs `{verifyCmd}` automatically right after your edits.");
+            sb.AppendLine($"Do NOT run shell or test commands yourself — the external harness runs {verifyDesc} automatically right after your edits.");
         }
         sb.AppendLine("Apply the minimal edits and briefly summarize what you changed.");
         return sb.ToString();
     }
 
-    private static string BuildExecutorPrompt(string task, PlanOutput plan, string verifyCmd, bool leanMode)
+    private static string BuildExecutorPrompt(string task, PlanOutput plan, string verifyCmd, string fastVerifyCmd, bool leanMode)
     {
         var planJson = JsonSerializer.Serialize(plan, StateStore.JsonOptions);
-        var verifyLine = string.IsNullOrWhiteSpace(verifyCmd)
+        var verifyDesc = DescribeVerifyCommands(fastVerifyCmd, verifyCmd);
+        var verifyLine = verifyDesc.Length == 0
             ? string.Empty
             : (leanMode
-                ? $"Do NOT run shell or test commands yourself — the external harness runs `{verifyCmd}` automatically right after your edits."
-                : $"Verification command (will also be checked externally): `{verifyCmd}`");
+                ? $"Do NOT run shell or test commands yourself — the external harness runs {verifyDesc} automatically right after your edits."
+                : $"Verification command (will also be checked externally): {verifyDesc}");
         return $"""
             You are the Executor. Implement the following approved plan faithfully and cleanly.
             Keep changes minimal and scoped to the plan.
@@ -1975,6 +2066,9 @@ public static class RunnerCommand
                 case "--verify-cmd" when i + 1 < args.Length:
                     opts.VerifyCmd = args[++i];
                     break;
+                case "--fast-verify-cmd" when i + 1 < args.Length:
+                    opts.FastVerifyCmd = args[++i];
+                    break;
                 case "--plan-effort" when i + 1 < args.Length:
                     opts.PlanEffort = args[++i];
                     break;
@@ -2022,6 +2116,9 @@ public static class RunnerCommand
                     break;
                 case "--claude-bin" when i + 1 < args.Length:
                     opts.ClaudeBin = args[++i];
+                    break;
+                case "--warm-replan":
+                    opts.WarmReplan = true;
                     break;
                 case "--no-effort":
                     opts.NoEffort = true;
@@ -2075,6 +2172,8 @@ public static class RunnerCommand
               --executor-model MODEL       Executor model alias/ID (default from config or sonnet)
               --reviewer-model MODEL       Reviewer model alias/ID (default from config or opus)
               --verify-cmd CMD             Override verification command
+              --fast-verify-cmd CMD        Quick check run before the full verify command; failure skips the full run
+              --warm-replan                Resume the planner session on replan (default: cold compact replan)
               --plan-effort LEVEL          Planner effort (default: medium)
               --replan-effort LEVEL        Replanner effort (default: high)
               --review-effort LEVEL        Reviewer effort (default: medium)

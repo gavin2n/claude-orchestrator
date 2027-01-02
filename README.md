@@ -164,11 +164,20 @@ claude-orch run --profile local-first \
 # DeepSeek worker -> Sonnet -> Opus replan (uses DEEPSEEK_API_KEY):
 claude-orch run --profile deepseek-first --verify-cmd "pytest -q" "Fix the failing tests"
 
+# Opus plan -> local worker -> Sonnet, with a quick check before the full gate:
+claude-orch run --profile plan-local \
+  --fast-verify-cmd "dotnet build" \
+  --verify-cmd "dotnet test" \
+  "Fix the failing tests"
+
+# Opus plan -> Haiku -> Sonnet:
+claude-orch run --profile plan-cheap --verify-cmd "dotnet test" "Fix the failing tests"
+
 # LiteLLM / Bedrock friendly flags:
 claude-orch run --no-effort --full-prompt --planner-model opus --executor-model sonnet --dry-run "Investigate timeout bug"
 ```
 
-By default `claude-orch run` runs in **lean mode** (`--system-prompt` replacing the full default prompt, `--strict-mcp-config`, `--disable-slash-commands`, minimal `--tools` per phase, free preflight `git ls-files` + `verify_cmd`, tiered effort `medium`/`high`/`low`, and warm `--resume` Opus replanning). Pass `--full-prompt` to opt out, or `--review auto` / `--review never` to control independent review.
+By default `claude-orch run` runs in **lean mode** (`--system-prompt` replacing the full default prompt, `--strict-mcp-config`, `--disable-slash-commands`, minimal `--tools` per phase, free preflight `git ls-files` + `verify_cmd`, tiered effort `medium`/`high`/`low`, and cold compact Opus replanning from the task, previous plan, failures/findings and diff; pass `--warm-replan` to `--resume` the planner session instead). Pass `--full-prompt` to opt out, or `--review auto` / `--review never` to control independent review.
 
 While a phase runs, each Claude tool call is printed to stderr as a live `[ORCH] [<phase> <elapsed>s] <Tool> <target>` line, and reviewer findings are printed as soon as a review fails.
 
