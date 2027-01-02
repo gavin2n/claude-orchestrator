@@ -19,6 +19,8 @@ public sealed record StreamParseResult(
     string Model,
     bool HasResult);
 
+public sealed record RunResult(int ExitCode, string Status, int Replans, string ReviewVerdict, double TotalCostUsd, double DurationSec, string WorktreePath, string WorktreeBranch, string CommitSha);
+
 public sealed class StreamEventAccumulator
 {
     private const int MaxTargetChars = 80;
@@ -243,6 +245,11 @@ public static class RunnerCommand
         public string? LocalModel { get; set; }
         public string? LocalApiKeyFile { get; set; }
         public bool Verbose { get; set; }
+        public bool InPlace { get; set; }
+        public bool Worktree { get; set; }
+        public string? WorktreeBranch { get; set; }
+        public string? BaseRef { get; set; }
+        public bool NoFetch { get; set; }
     }
 
     public static Dictionary<string, EscalationProfile> GetEffectiveProfiles(OrchestratorConfig cfg)
@@ -430,13 +437,18 @@ public static class RunnerCommand
         CostPer1MOutput = 0.0,
     };
 
-    public static int Execute(string[] args)
+    public static int Execute(string[] args) => ExecuteWithResult(args).ExitCode;
+
+    private static RunResult EarlyResult(int exitCode, string status)
+        => new(exitCode, status, 0, "N/A", 0, 0, string.Empty, string.Empty, string.Empty);
+
+    public static RunResult ExecuteWithResult(string[] args)
     {
         var opts = ParseArgs(args, out var showHelp, out var error);
         if (showHelp)
         {
             PrintUsage();
-            return 0;
+            return EarlyResult(0, "HELP");
         }
         if (error is not null || opts is null)
         {
@@ -445,7 +457,7 @@ public static class RunnerCommand
                 Console.Error.WriteLine(error);
             }
             PrintUsage();
-            return 1;
+            return EarlyResult(1, "INVALID_ARGS");
         }
 
         if (!string.IsNullOrEmpty(opts.TaskFile))
@@ -453,7 +465,7 @@ public static class RunnerCommand
             if (!File.Exists(opts.TaskFile))
             {
                 Console.Error.WriteLine($"Task file not found: {opts.TaskFile}");
-                return 1;
+                return EarlyResult(1, "INVALID_ARGS");
             }
             opts.Task = File.ReadAllText(opts.TaskFile).Trim();
         }
@@ -462,7 +474,7 @@ public static class RunnerCommand
         {
             Console.Error.WriteLine("Error: task description is required.");
             PrintUsage();
-            return 1;
+            return EarlyResult(1, "INVALID_ARGS");
         }
 
         var cfg = StateStore.LoadConfig();
@@ -477,7 +489,7 @@ public static class RunnerCommand
             if (!profiles.TryGetValue(profileName, out activeProfile))
             {
                 Console.Error.WriteLine($"Unknown profile '{profileName}'. Available: {string.Join(", ", profiles.Keys.OrderBy(k => k))}");
-                return 1;
+                return EarlyResult(1, "INVALID_ARGS");
             }
         }
 
@@ -485,7 +497,7 @@ public static class RunnerCommand
         if (strategy is not ("plan-first" or "adaptive"))
         {
             Console.Error.WriteLine($"Invalid strategy '{strategy}'. Use: plan-first or adaptive.");
-            return 1;
+            return EarlyResult(1, "INVALID_ARGS");
         }
 
         var reviewMode = opts.NoReview
@@ -494,7 +506,7 @@ public static class RunnerCommand
         if (reviewMode is not ("always" or "auto" or "never"))
         {
             Console.Error.WriteLine($"Invalid review mode '{reviewMode}'. Use: always, auto, or never.");
-            return 1;
+            return EarlyResult(1, "INVALID_ARGS");
         }
 
         var plannerModel = opts.PlannerModel ?? activeProfile?.PlannerModel ?? cfg.PlannerModel;
@@ -510,7 +522,22 @@ public static class RunnerCommand
         string? replanEffort = opts.NoEffort ? null : (opts.ReplanEffort ?? activeProfile?.ReplanEffort ?? cfg.ReplanEffort ?? cfg.Effort);
         string? reviewEffort = opts.NoEffort ? null : (opts.ReviewEffort ?? activeProfile?.ReviewEffort ?? cfg.ReviewEffort ?? cfg.Effort);
 
-        var cwd = Path.GetFullPath(StateStore.ExpandHome(opts.Cwd));
+        var requestedCwd = Path.GetFullPath(StateStore.ExpandHome(opts.Cwd));
+        WorktreeInfo? worktree;
+        try
+        {
+            worktree = WorktreeManager.Prepare(
+                requestedCwd,
+                new WorktreeOptions(opts.InPlace, opts.Worktree, opts.WorktreeBranch, opts.BaseRef, opts.NoFetch, opts.Task),
+                msg => Log(msg, opts.Verbose));
+        }
+        catch (InvalidOperationException ex)
+        {
+            Console.Error.WriteLine($"[ORCH] Worktree setup failed: {ex.Message}");
+            return EarlyResult(1, "WORKTREE_ERROR");
+        }
+
+        var cwd = worktree?.EffectiveCwd ?? requestedCwd;
         var workers = BuildWorkerLadder(activeProfile, executorModel, executorMaxTurns, maxFailures, opts);
 
         var totalCost = 0.0;
@@ -535,7 +562,7 @@ public static class RunnerCommand
             StateStore.AppendRunRecord(new RunRecord
             {
                 Timestamp = DateTimeOffset.UtcNow.ToString("O"),
-                Cwd = cwd,
+                Cwd = requestedCwd,
                 Task = opts.Task,
                 Profile = profileName ?? "default",
                 Strategy = strategy,
@@ -546,9 +573,84 @@ public static class RunnerCommand
                 Replans = replanCount,
                 TotalCostUsd = totalCost,
                 DurationSec = runClock.Elapsed.TotalSeconds,
-                WorktreeBranch = ProcessRunner.GetGitBranch(cwd),
+                WorktreeBranch = worktree?.Branch ?? ProcessRunner.GetGitBranch(cwd),
                 Phases = phases,
             });
+        }
+
+        RunResult Finish(string status, string verdict, int exitCode)
+        {
+            // Captured before the worktree is committed or removed.
+            var diffStat = ProcessRunner.GetGitDiffStat(cwd);
+            var commitSha = string.Empty;
+            var keep = false;
+
+            void Remove(WorktreeInfo info)
+            {
+                if (!WorktreeManager.RemoveWorktree(info))
+                {
+                    Console.Error.WriteLine($"[ORCH] Warning: could not remove worktree {info.Path}");
+                }
+            }
+
+            if (worktree is not null)
+            {
+                if (status is "ANSWERED" or "DRY_RUN")
+                {
+                    Remove(worktree);
+                }
+                else if (status == "DONE")
+                {
+                    try
+                    {
+                        var committed = WorktreeManager.HasChanges(worktree.Path)
+                            ? WorktreeManager.CommitAll(worktree.Path, BuildCommitMessage(opts.Task))
+                            : string.Empty;
+                        var head = WorktreeManager.GetHeadSha(worktree.Path);
+                        if (committed.Length == 0 && head == worktree.BaseSha)
+                        {
+                            Remove(worktree);
+                        }
+                        else
+                        {
+                            commitSha = head;
+                            keep = true;
+                        }
+                    }
+                    catch (InvalidOperationException ex)
+                    {
+                        Console.Error.WriteLine($"[ORCH] Commit failed: {ex.Message}");
+                        status = "COMMIT_ERROR";
+                        exitCode = 1;
+                        keep = true;
+                    }
+                }
+                else
+                {
+                    keep = true;
+                }
+            }
+
+            if (status != "PLAN_ERROR")
+            {
+                PrintSummary(status, replanCount, maxReplans, verdict, totalCost, diffStat, costTrail);
+            }
+            if (keep && worktree is not null)
+            {
+                WorktreeManager.PrintKept(worktree, commitSha, status == "DONE");
+            }
+            RecordRun(status, verdict);
+
+            return new RunResult(
+                exitCode,
+                status,
+                replanCount,
+                verdict,
+                totalCost,
+                runClock.Elapsed.TotalSeconds,
+                keep ? worktree!.Path : string.Empty,
+                keep ? worktree!.Branch : string.Empty,
+                commitSha);
         }
 
         // Free upfront context: tracked files + initial verification output (0 tokens).
@@ -607,8 +709,7 @@ public static class RunnerCommand
             if (!planRes.Ok)
             {
                 Console.Error.WriteLine($"[ORCH] Planner failed: {planRes.Error}");
-                RecordRun("PLAN_ERROR", reviewVerdict);
-                return 1;
+                return Finish("PLAN_ERROR", reviewVerdict, 1);
             }
 
             if (string.Equals(initialModel, plannerModel, StringComparison.OrdinalIgnoreCase))
@@ -620,17 +721,14 @@ public static class RunnerCommand
             if (string.Equals(plan.Mode, "answer", StringComparison.OrdinalIgnoreCase))
             {
                 Console.WriteLine(!string.IsNullOrWhiteSpace(plan.DirectAnswer) ? plan.DirectAnswer : planRes.Text);
-                PrintSummary("ANSWERED", replanCount, maxReplans, "SKIPPED", totalCost, cwd, costTrail);
-                RecordRun("ANSWERED", "SKIPPED");
-                return 0;
+                return Finish("ANSWERED", "SKIPPED", 0);
             }
 
             verifyCmd = !string.IsNullOrWhiteSpace(opts.VerifyCmd) ? opts.VerifyCmd : plan.VerifyCmd;
             if (opts.DryRun)
             {
                 Console.WriteLine(JsonSerializer.Serialize(plan, StateStore.JsonOptions));
-                PrintSummary("DRY_RUN", replanCount, maxReplans, "SKIPPED", totalCost, cwd, costTrail);
-                return 0;
+                return Finish("DRY_RUN", "SKIPPED", 0);
             }
         }
         else
@@ -937,9 +1035,13 @@ public static class RunnerCommand
             startTierIndex = workers.Count - 1;
         }
 
-        PrintSummary(finalStatus, replanCount, maxReplans, reviewVerdict, totalCost, cwd, costTrail);
-        RecordRun(finalStatus, reviewVerdict);
-        return finalStatus == "DONE" ? 0 : 1;
+        return Finish(finalStatus, reviewVerdict, finalStatus == "DONE" ? 0 : 1);
+    }
+
+    private static string BuildCommitMessage(string task)
+    {
+        var firstLine = task.Trim().Split('\n')[0].Trim();
+        return "orch: " + (firstLine.Length <= 72 ? firstLine : firstLine[..69] + "...");
     }
 
     public static StreamParseResult ParseStreamOutput(string stdout, string phaseLabel = "", TextWriter? progress = null)
@@ -1991,7 +2093,7 @@ public static class RunnerCommand
         int maxReplans,
         string reviewVerdict,
         double totalCost,
-        string cwd,
+        string stat,
         List<(string Label, double CostUsd)> costTrail)
     {
         Console.WriteLine();
@@ -2004,7 +2106,6 @@ public static class RunnerCommand
         {
             Console.WriteLine($"Breakdown:      {string.Join(" -> ", costTrail.Select(c => $"{c.Label}=${c.CostUsd:F4}"))}");
         }
-        var stat = ProcessRunner.GetGitDiffStat(cwd);
         if (!string.IsNullOrEmpty(stat))
         {
             Console.WriteLine("Changes:");
@@ -2138,6 +2239,21 @@ public static class RunnerCommand
                 case "--verbose":
                     opts.Verbose = true;
                     break;
+                case "--in-place" or "--no-worktree":
+                    opts.InPlace = true;
+                    break;
+                case "--worktree":
+                    opts.Worktree = true;
+                    break;
+                case "--worktree-branch" when i + 1 < args.Length:
+                    opts.WorktreeBranch = args[++i];
+                    break;
+                case "--base-ref" when i + 1 < args.Length:
+                    opts.BaseRef = args[++i];
+                    break;
+                case "--no-fetch":
+                    opts.NoFetch = true;
+                    break;
                 default:
                     if (a.StartsWith("-", StringComparison.Ordinal))
                     {
@@ -2154,6 +2270,12 @@ public static class RunnerCommand
             opts.Task = string.Join(" ", positionals);
         }
 
+        if (opts.InPlace && opts.Worktree)
+        {
+            error = "--in-place and --worktree cannot be combined.";
+            return null;
+        }
+
         return opts;
     }
 
@@ -2165,6 +2287,11 @@ public static class RunnerCommand
             Options:
               -f, --file PATH              Read task prompt from file
               --cwd PATH                   Working directory (default: current directory)
+              --in-place, --no-worktree    Edit the working directory directly
+              --worktree                   Create a worktree even without an 'origin' remote (from HEAD)
+              --worktree-branch NAME       Worktree branch (default: orch/<timestamp>-<slug>)
+              --base-ref REF               Worktree base (default: origin/HEAD, origin/main, origin/master)
+              --no-fetch                   Skip `git fetch origin --prune`
               --profile NAME               Escalation profile (see `claude-orch ctl profiles`)
               --strategy MODE              plan-first | adaptive (default: plan-first)
               --review MODE                always | auto | never (default: always)

@@ -255,7 +255,31 @@ public static class InstallCommand
         {
             try
             {
-                Directory.Delete(orchDir, recursive: true);
+                var worktrees = Path.Combine(orchDir, "worktrees");
+                if (Directory.Exists(worktrees) && Directory.EnumerateFileSystemEntries(worktrees).Any())
+                {
+                    // Kept worktrees may hold unmerged work.
+                    foreach (var entry in Directory.EnumerateFileSystemEntries(orchDir).ToList())
+                    {
+                        if (string.Equals(Path.GetFileName(entry), "worktrees", StringComparison.OrdinalIgnoreCase))
+                        {
+                            continue;
+                        }
+                        if (Directory.Exists(entry))
+                        {
+                            Directory.Delete(entry, recursive: true);
+                        }
+                        else
+                        {
+                            File.Delete(entry);
+                        }
+                    }
+                    Console.WriteLine($"Note: kept existing worktrees in {worktrees}. Remove them manually once merged.");
+                }
+                else
+                {
+                    Directory.Delete(orchDir, recursive: true);
+                }
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {

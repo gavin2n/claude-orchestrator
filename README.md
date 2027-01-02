@@ -183,6 +183,51 @@ While a phase runs, each Claude tool call is printed to stderr as a live `[ORCH]
 
 Every real (non `--dry-run`) run appends one JSON line to `runs.jsonl` in the `logs` directory next to the state directory (default `~/.claude/orchestrator/logs/runs.jsonl`). The record includes the full task text and reviewer findings. `claude-orch ctl report` summarizes pass rate, cost, duration and replans per profile, plus recent runs.
 
+#### Worktrees (default with an `origin` remote)
+
+When `--cwd` is a git repo with an `origin` remote, `claude-orch run` works in a fresh worktree branched from `origin/<default>` (after `git fetch origin --prune`; if the fetch fails, cached refs are used with a warning). Your checkout and uncommitted edits are not touched. Without an `origin` remote (or outside git) it runs in place.
+
+| Flag | Effect |
+| --- | --- |
+| `--in-place` / `--no-worktree` | Edit `--cwd` directly |
+| `--worktree` | Create a worktree even without `origin` (from `HEAD`) |
+| `--worktree-branch NAME` | Branch name (default `orch/<yyyyMMdd-HHmmss>-<slug>`) |
+| `--base-ref REF` | Base ref (default `origin/HEAD`, `origin/main`, `origin/master`) |
+| `--no-fetch` | Skip the fetch |
+
+- `ANSWERED`, `--dry-run`, or `DONE` with no changes: the worktree and its branch are removed.
+- `DONE` with changes: everything is committed on the worktree branch (your git identity, or `claude-orch` if unset) and merge / PR / cleanup commands are printed. In-place runs never auto-commit.
+- Failures keep the worktree for inspection.
+- Worktrees live in `worktrees/` next to the state directory (default `~/.claude/orchestrator/worktrees`); `CLAUDE_ORCH_STATE_DIR` relocates them.
+- A fresh worktree has no ignored files (`obj`, `node_modules`, ...), so verify commands must restore dependencies (a bare `dotnet build --no-restore` fails there).
+- Commits use `git add -A`, so build artifacts your repo does not ignore are committed too.
+
+#### Batch runner
+
+```bash
+claude-orch batch plan.json --cwd /path/to/repo --verify-cmd "dotnet test"
+```
+
+Batches run sequentially in one shared worktree. Each successful batch becomes a checkpoint commit; a failed batch is rolled back (`git reset --hard` + `git clean -fd`), earlier commits stay, and the run stops unless `--continue-on-error`. A rolled-up table is printed at the end. An in-place batch requires a clean working tree.
+
+JSON manifest (`task_file` is relative to the manifest):
+
+```json
+{
+  "profile": "balanced",
+  "verify_cmd": "dotnet test",
+  "base_ref": "origin/main",
+  "batches": [
+    { "name": "Models", "task": "Add the models", "commit_message": "add models" },
+    { "name": "API", "task_file": "api.md", "fast_verify_cmd": "dotnet build" }
+  ]
+}
+```
+
+Markdown manifest (`.md`): each `## Title` section (outside code fences) is one batch whose body is the task; text before the first heading is ignored.
+
+Options: `--cwd`, `--profile`, `--verify-cmd`, `--fast-verify-cmd`, the worktree flags above, `--continue-on-error`, `--claude-bin`, `--verbose`. Precedence for profile and verify commands is batch entry, then CLI, then manifest top level; for `base_ref` it is CLI, then manifest.
+
 It intentionally avoids `--json-schema` and passes prompts over stdin with comma-joined `--disallowedTools` (works on Claude Code `2.1.358+`, Bedrock, LiteLLM, and Windows without 32KB CLI arg limits). On Windows, it auto-discovers Claude Desktop's bundled `claude.exe` when `claude` isn't on `PATH`.
 
 ---
@@ -213,7 +258,7 @@ It intentionally avoids `--json-schema` and passes prompts over stdin with comma
 # Windows:
 .\uninstall.ps1
 ```
-Removes only orchestrator-owned agents, skills, `settings.json` hook entries, and `<claude_dir>/orchestrator/`, leaving all other hooks and settings untouched.
+Removes only orchestrator-owned agents, skills, `settings.json` hook entries, and `<claude_dir>/orchestrator/`, leaving all other hooks and settings untouched. A non-empty `orchestrator/worktrees/` directory is preserved so unmerged work is not lost.
 
 ---
 

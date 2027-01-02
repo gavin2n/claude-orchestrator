@@ -28,6 +28,7 @@ internal static class Program
             "hook" => HookCommand.Execute(),
             "ctl" => CtlCommand.Execute(rest),
             "run" => RunnerCommand.Execute(rest),
+            "batch" => BatchCommand.Execute(rest),
             "install" => InstallCommand.ExecuteInstall(rest),
             "uninstall" => InstallCommand.ExecuteUninstall(rest),
             _ => UnknownCommand(command),
@@ -50,6 +51,8 @@ internal static class Program
               claude-orch hook                    Handle a Claude Code lifecycle hook JSON payload on stdin
               claude-orch ctl <subcommand>        Control/inspect session state or run `doctor`
               claude-orch run [options] "<task>"  Run the standalone external plan/execute/replan/review loop
+              claude-orch batch <manifest> [options]
+                                                  Run manifest tasks in one shared worktree with checkpoints
               claude-orch install [options]       Install agents, skills, config, and hooks into .claude/
               claude-orch uninstall [options]     Remove orchestrator files and hook entries from .claude/
               claude-orch --version               Print version
