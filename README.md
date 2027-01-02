@@ -1,6 +1,8 @@
 # claude-orchestrator
 
-A zero-NuGet-dependency **.NET 8 / C#** (`net8.0` with `RollForward=Major` for .NET 8/9/10) harness that brings **Antigravity Orchestrator's** two-phase planner/executor loop to **Claude Code** across:
+[![CI](https://github.com/gavin2n/claude-orchestrator/actions/workflows/ci.yml/badge.svg)](https://github.com/gavin2n/claude-orchestrator/actions/workflows/ci.yml)
+
+A zero-NuGet-dependency **.NET 8 / C#** (`net8.0` with `RollForward=Major` for .NET 8/9/10) planner, executor, and adversarial reviewer harness for **Claude Code** across:
 
 - **Claude subscription** (Claude Desktop Code tab, CLI, VS Code)
 - **Amazon Bedrock** (`CLAUDE_CODE_USE_BEDROCK=1`)
@@ -13,7 +15,7 @@ Works natively on **Windows, macOS, and Linux** — no Python, no `jq`, no `/adv
 ## How It Works
 
 ```text
-  User Prompt (/orch <task>)
+  User Prompt (/orch <task>  or  claude-orch run "<task>")
           │
           ▼
   ┌──────────────────────────┐
@@ -26,25 +28,26 @@ Works natively on **Windows, macOS, and Linux** — no Python, no `jq`, no `/adv
               │             REPLAN_TRIGGERS)                 │
               ▼                                              │
   ┌──────────────────────────┐                               │
-  │  orch-executor (Sonnet)  │                               │
-  │  Edits + runs VERIFY_CMD │── fail 1/2 ──► 1 retry        │
+  │  Executor tier(s)        │                               │
+  │  (local / Haiku / Sonnet)│── fail 1/2 ──► retry/escalate │
   └───────────┬──────────────┘── fail 2/2 ──► CIRCUIT BREAKER│
               │                               LOCKED! ───────┘
-              │ SubagentStop runs VERIFY_CMD deterministically
+              │ Deterministic verify (--fast-verify-cmd -> --verify-cmd)
               ▼
   ┌──────────────────────────┐
   │ orch-reviewer (read-only)│
   │ Opus • audits git diff   │── FAIL ──► replan w/ findings
+  │ + Read/Grep/Glob checks  │
   └───────────┬──────────────┘
               │ PASS
               ▼
-        ctl done & summary
+    checkpoint commit / summary + runs.jsonl
 ```
 
-Two complementary modes ship in the single `claude-orch` binary:
+Everything ships in a single `claude-orch` executable with two complementary modes:
 
-1. **Native Claude Code pack** (`claude-orch install`): embeds `orch-planner`, `orch-executor`, and `orch-reviewer` subagents, `/orch` and `/orch-off` skills, and `settings.json` lifecycle hooks (`UserPromptSubmit`, `SubagentStart`, `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `SubagentStop`, `SessionEnd`). All session state lives under `~/.claude/orchestrator/state` (never inside your git repo).
-2. **External headless runner** (`claude-orch run "<task>"`): wraps `claude -p --output-format stream-json --verbose` with zero hook dependency — works even in CI or on locked-down enterprise laptops where IT sets `allowManagedHooksOnly: true`.
+1. **Native Claude Code pack** (`claude-orch install`): embeds `orch-planner`, `orch-executor`, and `orch-reviewer` subagents, `/orch` and `/orch-off` skills, and `settings.json` lifecycle hooks (`UserPromptSubmit`, `SubagentStart`, `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `SubagentStop`, `SessionEnd`). All session state lives under `~/.claude/orchestrator/state` (never inside your repository).
+2. **External headless & batch runners** (`claude-orch run` / `claude-orch batch`): wraps `claude -p --output-format stream-json --verbose` with zero hook dependency — works in CI, overnight batch runs, or locked-down enterprise laptops where IT sets `allowManagedHooksOnly: true`.
 
 ---
 
@@ -56,21 +59,21 @@ Two complementary modes ship in the single `claude-orch` binary:
 
 ### macOS / Linux
 ```bash
-git clone https://github.com/gavin2n/claude-orchestrator.git claude-orchestrator
+git clone https://github.com/gavin2n/claude-orchestrator.git
 cd claude-orchestrator
 ./install.sh
 ```
 
 ### Windows (PowerShell)
 ```powershell
-git clone https://github.com/gavin2n/claude-orchestrator.git claude-orchestrator
+git clone https://github.com/gavin2n/claude-orchestrator.git
 cd claude-orchestrator
 .\install.ps1
 # If scripts are blocked by PowerShell execution policy:
 powershell -ExecutionPolicy Bypass -File .\install.ps1
 ```
 
-Then restart Claude Code (or Desktop) and run:
+Restart Claude Code (or Desktop) and run:
 ```text
 /orch add input validation to the signup endpoint and unit tests
 ```
@@ -84,14 +87,72 @@ Run diagnostics anytime:
 
 ---
 
+## Built-in Profiles
+
+Select a profile with `--profile <name>` on `claude-orch run` or `claude-orch batch` (list all built-in + custom profiles with `claude-orch ctl profiles`).
+
+| Profile | Strategy | Review | Worker Ladder | Default Efforts (plan/review/replan) | Best For |
+| --- | --- | --- | --- | --- | --- |
+| `balanced` | `plan-first` | `always` | `sonnet` | `medium` / `medium` / `high` | Everyday feature work & bug fixes |
+| `thorough` | `plan-first` | `always` | `sonnet` | `high` / `high` / `high` | High-stakes, security, or hardware changes |
+| `plan-cheap` | `plan-first` | `always` | `haiku` → `sonnet` | `medium` / `medium` / `high` | High quality with lower Claude quota usage |
+| `plan-local` | `plan-first` | `always` | `local` ($0) → `sonnet` | `medium` / `medium` / `high` | Opus plan/review paired with local GPU worker |
+| `pro-saver` | `adaptive` | `auto` | `haiku` → `sonnet` | `medium` / `low` / `high` | Stretching Claude Pro quota on simple tasks |
+| `local-first` | `adaptive` | `auto` | `local` ($0) → `haiku` → `sonnet` | `medium` / `low` / `high` | Local-first execution with cloud escalation |
+| `deepseek-first` | `adaptive` | `auto` | `deepseek` → `sonnet` | `medium` / `low` / `high` | DeepSeek API worker (`DEEPSEEK_API_KEY`) |
+| `local-deepseek-claude` | `adaptive` | `auto` | `local` → `deepseek` → `sonnet` | `medium` / `low` / `high` | Full multi-tier cost ladder |
+
+### Custom Profiles (`~/.claude/orchestrator/config.json`)
+Add your own profiles under `"profiles"` (and optionally set `"default_profile"`). Re-running `install.sh` / `install.ps1` preserves custom profiles automatically.
+
+```json
+{
+  "default_profile": "balanced",
+  "profiles": {
+    "my-local": {
+      "description": "Local OpenAI-compatible worker with Opus plan/review",
+      "strategy": "plan-first",
+      "review_mode": "always",
+      "planner_model": "opus",
+      "reviewer_model": "opus",
+      "plan_effort": "medium",
+      "review_effort": "medium",
+      "replan_effort": "high",
+      "workers": [
+        {
+          "name": "local",
+          "provider": "openai",
+          "model": "qwen4-35b",
+          "base_url": "http://127.0.0.1:8080/v1",
+          "api_key_file": "/path/to/.api-key",
+          "max_turns": 15,
+          "max_failures": 1,
+          "timeout_sec": 120
+        },
+        {
+          "name": "sonnet",
+          "provider": "claude",
+          "model": "sonnet",
+          "max_turns": 30,
+          "max_failures": 2,
+          "timeout_sec": 420
+        }
+      ]
+    }
+  }
+}
+```
+
+---
+
 ## Provider Setup Guides
 
 ### 1. Claude Subscription (Desktop Code Tab / CLI / VS Code)
-Default preset (`claude-sub`) uses the built-in `opus` and `sonnet` aliases with `effort: high` on the planner and reviewer:
+The default `claude-sub` preset uses the built-in `opus` and `sonnet` aliases with tiered effort (`plan=medium`, `review=medium`, `replan=high`):
 ```bash
 ./install.sh --preset claude-sub
 ```
-In Claude Desktop's Code tab, `/orch` and hooks work automatically because `install.sh` / `install.ps1` writes the **full absolute executable path** into `settings.json` and `SKILL.md` (no `PATH` assumptions).
+In Claude Desktop's Code tab, `/orch` and hooks work automatically because the installer writes the **full absolute executable path** into `settings.json` and `SKILL.md` (no `PATH` assumptions).
 
 ### 2. Amazon Bedrock
 Pin your org's Bedrock inference profile IDs in your shell (or pass explicit model IDs at install time):
@@ -124,14 +185,14 @@ export CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS=1
 
 ## Usage
 
-### Interactive (inside Claude Code / Desktop Code tab)
-- `/orch <task>` — single-task orchestrator run (`plan` effort `medium`, `review` effort `low`, `replan` effort `high`; releases lock when done)
+### Interactive (Mode 1 — Claude Code / Desktop Code tab)
+- `/orch <task>` — single-task run (`plan=medium`, `review=medium`, `replan=high`; releases lock when done)
 - `/orch --fast <task>` — skips upfront Opus planning and skips `orch-reviewer` on trivial verified non-test diffs (≤2 files, ≤40 lines, 0 replans); still escalates to `orch-planner` on the 2-strike circuit breaker
 - `/orch --no-review <task>` — skips `orch-reviewer` after verification passes
 - `/orch --sticky <task>` — keeps main-session read-only lock active across follow-up turns
 - `/orch-off` (or `/orch off`) — immediately disables orchestrator mode and releases the lock
 
-### Session Control & Diagnostics
+### Session Control, Profiles & Telemetry
 ```bash
 claude-orch ctl status [--session ID] [--json]
 claude-orch ctl doctor [--claude-dir PATH]
@@ -141,7 +202,9 @@ claude-orch ctl set-plan --verify-cmd "dotnet test" [--replan]
 claude-orch ctl off
 ```
 
-### External Headless Runner (CI or `allowManagedHooksOnly: true`)
+Every real (non `--dry-run`) headless run appends a structured JSON line to `runs.jsonl` in the `logs` directory next to the state directory (default `~/.claude/orchestrator/logs/runs.jsonl`), capturing per-phase model/effort/cost/duration/turns, replans, reviewer verdict/findings, and `worktree_branch`. `claude-orch ctl report` prints pass rate, average/total cost, average duration, and replans grouped by profile plus recent runs.
+
+### External Headless Runner (Mode 2 — CI or `allowManagedHooksOnly: true`)
 ```bash
 claude-orch run "Refactor payment retries and add tests" \
   --cwd /path/to/repo \
@@ -150,11 +213,14 @@ claude-orch run "Refactor payment retries and add tests" \
   --max-failures 2 \
   --max-replans 3
 
-# Lean adaptive escalation (stretches Claude Pro quota):
-claude-orch run --profile pro-saver --verify-cmd "dotnet test" "Fix the failing tests"
+# Dual-stage verification (fast loop gate before full test suite):
+claude-orch run --profile plan-cheap \
+  --fast-verify-cmd "dotnet build" \
+  --verify-cmd "dotnet test" \
+  "Fix the failing tests"
 
-# Local OpenAI-compatible worker (e.g. Qwen4 / Gemma4) -> Haiku -> Sonnet -> Opus replan:
-claude-orch run --profile local-first \
+# Local OpenAI-compatible worker -> Sonnet -> Opus replan:
+claude-orch run --profile plan-local \
   --local-url http://127.0.0.1:8080/v1 \
   --local-model qwen4-35b \
   --local-api-key-file /path/to/.api-key \
@@ -164,28 +230,21 @@ claude-orch run --profile local-first \
 # DeepSeek worker -> Sonnet -> Opus replan (uses DEEPSEEK_API_KEY):
 claude-orch run --profile deepseek-first --verify-cmd "pytest -q" "Fix the failing tests"
 
-# Opus plan -> local worker -> Sonnet, with a quick check before the full gate:
-claude-orch run --profile plan-local \
-  --fast-verify-cmd "dotnet build" \
-  --verify-cmd "dotnet test" \
-  "Fix the failing tests"
-
-# Opus plan -> Haiku -> Sonnet:
-claude-orch run --profile plan-cheap --verify-cmd "dotnet test" "Fix the failing tests"
-
 # LiteLLM / Bedrock friendly flags:
 claude-orch run --no-effort --full-prompt --planner-model opus --executor-model sonnet --dry-run "Investigate timeout bug"
 ```
 
-By default `claude-orch run` runs in **lean mode** (`--system-prompt` replacing the full default prompt, `--strict-mcp-config`, `--disable-slash-commands`, minimal `--tools` per phase, free preflight `git ls-files` + `verify_cmd`, tiered effort `medium`/`high`/`low`, and cold compact Opus replanning from the task, previous plan, failures/findings and diff; pass `--warm-replan` to `--resume` the planner session instead). Pass `--full-prompt` to opt out, or `--review auto` / `--review never` to control independent review.
+Key runtime behaviors in `claude-orch run`:
+- **Lean mode (default):** uses `--system-prompt`, `--strict-mcp-config`, `--disable-slash-commands`, minimal `--tools` per phase, free preflight `git ls-files` + verify output, and tiered efforts (`plan=medium`, `review=medium`, `replan=high`). Pass `--full-prompt` to opt out or `--review auto` / `--review never` to adjust review policy.
+- **Reviewer rigor:** the reviewer always receives read-only `Read,Grep,Glob` tools and inspects both tracked diffs and untracked text files (up to 24 KB inline) to verify untouched callers, sibling operations, installed dependency contracts, failure/recovery paths, and backwards compatibility.
+- **Live streaming progress:** parses `claude -p --output-format stream-json --verbose` line-by-line and prints `[ORCH] [<phase> <elapsed>s] <Tool> <target>` heartbeats to stderr. Reviewer findings are printed immediately on `FAIL`, before replanning.
+- **Cold compact replan (default):** replans from `{task, previous plan, failures/findings, diffStat, diff}` without re-ingesting the full exploration transcript. Pass `--warm-replan` to `--resume` the planner session instead.
+- **Dual-stage verification:** when `--fast-verify-cmd` is set, retries short-circuit on fast-check failure; the full `--verify-cmd` runs once the fast check passes and before review.
+- **Windows & gateway compatibility:** intentionally avoids `--json-schema`, sends prompts over stdin with comma-joined `--disallowedTools` (avoiding 32 KB Windows CLI limits), and auto-discovers Claude Desktop's bundled `claude.exe` when `claude` isn't on `PATH`.
 
-While a phase runs, each Claude tool call is printed to stderr as a live `[ORCH] [<phase> <elapsed>s] <Tool> <target>` line, and reviewer findings are printed as soon as a review fails.
+### Worktrees (default with an `origin` remote)
 
-Every real (non `--dry-run`) run appends one JSON line to `runs.jsonl` in the `logs` directory next to the state directory (default `~/.claude/orchestrator/logs/runs.jsonl`). The record includes the full task text and reviewer findings. `claude-orch ctl report` summarizes pass rate, cost, duration and replans per profile, plus recent runs.
-
-#### Worktrees (default with an `origin` remote)
-
-When `--cwd` is a git repo with an `origin` remote, `claude-orch run` works in a fresh worktree branched from `origin/<default>` (after `git fetch origin --prune`; if the fetch fails, cached refs are used with a warning). Your checkout and uncommitted edits are not touched. Without an `origin` remote (or outside git) it runs in place.
+When `--cwd` is a git repo with an `origin` remote, `claude-orch run` and `claude-orch batch` create a fresh worktree branched from `origin/<default>` (after `git fetch origin --prune`; falls back to cached refs with a warning if offline). Your checkout and uncommitted edits are never touched. Without an `origin` remote (or outside git), it runs in place.
 
 | Flag | Effect |
 | --- | --- |
@@ -193,24 +252,24 @@ When `--cwd` is a git repo with an `origin` remote, `claude-orch run` works in a
 | `--worktree` | Create a worktree even without `origin` (from `HEAD`) |
 | `--worktree-branch NAME` | Branch name (default `orch/<yyyyMMdd-HHmmss>-<slug>`) |
 | `--base-ref REF` | Base ref (default `origin/HEAD`, `origin/main`, `origin/master`) |
-| `--no-fetch` | Skip the fetch |
+| `--no-fetch` | Skip `git fetch origin --prune` |
 
-- `ANSWERED`, `--dry-run`, or `DONE` with no changes: the worktree and its branch are removed.
-- `DONE` with changes: everything is committed on the worktree branch (your git identity, or `claude-orch` if unset) and merge / PR / cleanup commands are printed. In-place runs never auto-commit.
-- Failures keep the worktree for inspection.
+- `ANSWERED`, `--dry-run`, or `DONE` with no changes: the temporary worktree and branch are removed automatically.
+- `DONE` with changes: everything is committed on the worktree branch (using your git identity, or `claude-orch` if unset) and ready-to-run merge / PR / cleanup commands are printed. In-place runs never auto-commit.
+- Failures keep the worktree intact for inspection.
 - Worktrees live in `worktrees/` next to the state directory (default `~/.claude/orchestrator/worktrees`); `CLAUDE_ORCH_STATE_DIR` relocates them.
-- A fresh worktree has no ignored files (`obj`, `node_modules`, ...), so verify commands must restore dependencies (a bare `dotnet build --no-restore` fails there).
-- Commits use `git add -A`, so build artifacts your repo does not ignore are committed too.
+- Fresh worktrees contain no ignored files (`obj/`, `node_modules/`, `.venv/`), so verify commands should restore dependencies when needed.
+- Commits stage with `git add -A`, so ensure build outputs are properly gitignored.
 
-#### Batch runner
+### Batch Runner (`claude-orch batch`)
 
 ```bash
 claude-orch batch plan.json --cwd /path/to/repo --verify-cmd "dotnet test"
 ```
 
-Batches run sequentially in one shared worktree. Each successful batch becomes a checkpoint commit; a failed batch is rolled back (`git reset --hard` + `git clean -fd`), earlier commits stay, and the run stops unless `--continue-on-error`. A rolled-up table is printed at the end. An in-place batch requires a clean working tree.
+Batches execute sequentially in one shared fresh worktree. Each passing batch creates a checkpoint commit; a failing batch is rolled back (`git reset --hard HEAD` + `git clean -fd`) while earlier passing commits stay intact, stopping unless `--continue-on-error` is passed. A rolled-up cost/verdict/commit table is printed at the end.
 
-JSON manifest (`task_file` is relative to the manifest):
+JSON manifest (`task_file` paths resolve relative to the manifest):
 
 ```json
 {
@@ -224,11 +283,9 @@ JSON manifest (`task_file` is relative to the manifest):
 }
 ```
 
-Markdown manifest (`.md`): each `## Title` section (outside code fences) is one batch whose body is the task; text before the first heading is ignored.
+Markdown manifest (`.md`): each `## Title` section (outside code fences) defines a batch whose body is the task prompt.
 
-Options: `--cwd`, `--profile`, `--verify-cmd`, `--fast-verify-cmd`, the worktree flags above, `--continue-on-error`, `--claude-bin`, `--verbose`. Precedence for profile and verify commands is batch entry, then CLI, then manifest top level; for `base_ref` it is CLI, then manifest.
-
-It intentionally avoids `--json-schema` and passes prompts over stdin with comma-joined `--disallowedTools` (works on Claude Code `2.1.358+`, Bedrock, LiteLLM, and Windows without 32KB CLI arg limits). On Windows, it auto-discovers Claude Desktop's bundled `claude.exe` when `claude` isn't on `PATH`.
+Options: `--cwd`, `--profile`, `--verify-cmd`, `--fast-verify-cmd`, `--in-place` / `--no-worktree`, `--worktree`, `--worktree-branch`, `--base-ref`, `--no-fetch`, `--continue-on-error`, `--claude-bin`, `--verbose`. Precedence for profile and verify commands is batch entry → CLI → manifest top level; for `base_ref` it is CLI → manifest.
 
 ---
 
@@ -242,7 +299,7 @@ It intentionally avoids `--json-schema` and passes prompts over stdin with comma
 | `--planner-model MODEL` | `opus` | Planner model alias or full ID |
 | `--executor-model MODEL` | `sonnet` | Executor model alias or full ID |
 | `--reviewer-model MODEL` | `opus` | Reviewer model alias or full ID |
-| `--effort LEVEL` / `--no-effort` | `medium`/`low`/`high` | Override effort for both planner & reviewer (`--plan-effort` / `--review-effort` set individually) |
+| `--effort LEVEL` / `--no-effort` | `medium`/`medium`/`high` | Override effort for planner & reviewer (`--plan-effort` / `--review-effort` set individually) |
 | `--max-failures N` | `2` | Consecutive verification failures before circuit breaker |
 | `--no-main-lock` | off | Allow main thread to edit source files during `/orch` |
 
@@ -262,11 +319,35 @@ Removes only orchestrator-owned agents, skills, `settings.json` hook entries, an
 
 ---
 
+## Project Layout
+
+```text
+src/ClaudeOrch/
+  Program.cs                  CLI entrypoint
+  Commands/
+    BatchCommand.cs           JSON/Markdown multi-batch runner
+    CtlCommand.cs             Session control, doctor, profiles, report
+    HookCommand.cs            7 Claude Code lifecycle hook handlers
+    InstallCommand.cs         Idempotent installer / uninstaller
+    RunnerCommand.cs          Headless plan/execute/replan/review loop
+  Core/
+    BashGuard.cs              Read-only shell guard (Bash & PowerShell)
+    OpenAiWorker.cs           Zero-dependency OpenAI-compatible worker client
+    ProcessRunner.cs          Streaming process execution & git helpers
+    StateStore.cs             Atomic session/config persistence & JSONL logs
+    WorktreeManager.cs        Remote origin worktree lifecycle & checkpoints
+  Models/                     Config, session, hook payload, & run record models
+  Templates/                  Embedded agent prompts & /orch skills
+tests/ClaudeOrch.Tests/       xUnit test suite (147 tests)
+```
+
+---
+
 ## Troubleshooting
 
-- **Hooks blocked at work (`allowManagedHooksOnly: true`)**: Run `claude-orch ctl doctor` to check. If managed policy blocks user/project hooks, use `claude-orch run "<task>"` instead — it enforces the same loop externally.
-- **Desktop app can't find `dotnet` / `claude-orch`**: `install.sh` / `install.ps1` embeds the full path to `claude-orch`, and `claude-orch` is a compiled `.NET` app. Verify with `claude-orch ctl doctor`.
-- **Re-installing is safe**: Existing `settings.json` is backed up (`settings.json.bak.<timestamp>`), only previous `claude-orch hook` entries are replaced, and custom `default_profile` / `profiles` entries in `orchestrator/config.json` are preserved.
+- **Hooks blocked at work (`allowManagedHooksOnly: true`):** Run `claude-orch ctl doctor` to check. If managed policy blocks user/project hooks, use `claude-orch run "<task>"` instead — it enforces the same loop externally.
+- **Desktop app can't find `dotnet` / `claude-orch`:** `install.sh` / `install.ps1` embeds the full executable path to the compiled `.NET` binary. Verify with `claude-orch ctl doctor`.
+- **Re-installing is safe:** Existing `settings.json` is backed up (`settings.json.bak.<timestamp>`), only previous `claude-orch hook` entries are replaced, and custom `default_profile` / `profiles` entries in `orchestrator/config.json` are preserved.
 
 ---
 
@@ -276,3 +357,7 @@ Removes only orchestrator-owned agents, skills, `settings.json` hook entries, an
 dotnet build ClaudeOrch.sln -c Release
 dotnet test ClaudeOrch.sln -c Release
 ```
+
+## Security
+
+See [SECURITY.md](SECURITY.md) for vulnerability reporting and log-handling guidance.

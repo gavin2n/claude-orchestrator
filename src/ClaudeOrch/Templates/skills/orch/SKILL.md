@@ -1,6 +1,6 @@
 ---
 name: orch
-description: Run a task through the Antigravity-style two-phase planner/executor/reviewer orchestrator with deterministic circuit-breaker hand-backs.
+description: Run a task through a two-phase planner/executor/reviewer harness with deterministic verification and circuit-breaker hand-backs.
 argument-hint: "[--sticky] [--fast] [--no-review] <task>"
 ---
 

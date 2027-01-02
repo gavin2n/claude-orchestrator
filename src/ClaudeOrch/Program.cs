@@ -45,7 +45,7 @@ internal static class Program
     private static void PrintUsage()
     {
         Console.WriteLine("""
-            claude-orch — Antigravity-style two-phase planner/executor harness for Claude Code
+            claude-orch — .NET 8 two-phase planner/executor/reviewer harness for Claude Code
 
             Usage:
               claude-orch hook                    Handle a Claude Code lifecycle hook JSON payload on stdin
